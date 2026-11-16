@@ -16,6 +16,9 @@
 #   varnameout [o] default: varnamein
 #   mode       "select" or a cdo statistic, e.g. "fldmean"
 #   mode_name  [o] name of `mode` in fout/pathout, e.g. "fldmean" for mode = "fldsum" with weights; default: mode
+#   area       [o] area the data are restricted to (e.g. by `cdo_pre` = "-sellonlatbox,-180,180,0,90"), e.g. "NH";
+#              in fout only, after the optional depth: <mode_name>[_<depth>]_<area>; pathout stays <mode_name>/;
+#              default: none (global)
 #   mode_args  [o] e.g. mode = "zonmean", mode_args = "zonal_1" --> "-zonmean,zonal_1"
 #   dtin       [o] <dtin> in fout; default: inferred from the input; set if cdo_pre changes the frequency
 #   level      [o] level(s) to select, by VALUE, e.g. "0,10,50" -- give this or `levidx`, not both
@@ -28,8 +31,8 @@
 #   experiment [o] e.g. "esm-ssp585"
 #   variant    [o] default: "r1i1p1f1"
 #   grid       [o] default: "gn"
-#   pathout    [o] default: pathin; "/<setup>/<mode_name>/<varnameout>" is appended
-#   fout       [o] default: <varnameout>_<dtin>_<mode_name>[_<depth>]_<setup>[_<model>]_<experiment>_<variant>_<grid>_<from>-<to>.nc
+#   pathout    [o] default: pathin; "/<setup>/<mode_name>/<varnameout>" is appended (without <area>)
+#   fout       [o] default: <varnameout>_<dtin>_<mode_name>[_<depth>][_<area>]_<setup>[_<model>]_<experiment>_<variant>_<grid>_<from>-<to>.nc
 #   do         [o] F: skip the job; default: T
 # if `save_fout_an`, the annual mean of a sub-annual time series fout is also saved (<dtin> = "year")
 # `mc_cores` > 1 runs the jobs in parallel (parallel::mclapply); each job's console output (incl. every
@@ -64,7 +67,7 @@ if (!user_set("jobs")) stop("must provide a `jobs` list before sourcing post.r; 
 
 # every job a named list of known fields
 known_fields <- c("pathin", "fpattern", "from", "to", "varnamein", "varnameout",
-                  "mode", "mode_name", "mode_args", "dtin", "level", "levidx", "code", "cdo_pre", "cdo_post",
+                  "mode", "mode_name", "mode_args", "area", "dtin", "level", "levidx", "code", "cdo_pre", "cdo_post",
                   "setup", "model", "experiment", "variant", "grid", "pathout", "fout", "do")
 if (!is.list(jobs) || length(jobs) == 0) stop("`jobs` must be a non-empty list of jobs")
 for (jobi in seq_along(jobs)) {
@@ -539,6 +542,10 @@ run_job <- function(jobi) {
     mode <- job_get(job, "mode")
     mode_args <- job_get(job, "mode_args", "")
     mode_name <- job_get(job, "mode_name", mode)
+    area <- job_get(job, "area", "")
+    if (!is.character(area) || length(area) != 1 || grepl("[/_[:space:]]", area)) stop("job ", jobi, ": `area` must be one string without \"/\", \"_\" or spaces, e.g. \"NH\"")
+    # area: not in pathout, i.e. area files go into the same <mode_name>/ dir as global ones; in fout after the depth:
+    # <mode_name>[_<depth>]_<area>, so that e.g. depth "30" of area "NH" cannot be confused with an (old) area "NH_30"
     level <- job_get(job, "level", "")
     levidx <- job_get(job, "levidx", "")
     codes <- job_get(job, "code", "") # resolved below
@@ -590,7 +597,7 @@ run_job <- function(jobi) {
     if (is.null(fout_given)) {
         dtin <- job_get(job, "dtin", get_dt_from_file(files, from, to))
         depth <- if (nzchar(level)) gsub(",", "-", level, fixed=T) else if (nzchar(levidx)) paste0("idx", gsub(",", "-", levidx, fixed=T)) else ""
-        segs <- c(varnameout, dtin, mode_name, depth, job_get(job, "setup"), job_get(job, "model", ""), job_get(job, "experiment", ""), variant, grid)
+        segs <- c(varnameout, dtin, mode_name, depth, area, job_get(job, "setup"), job_get(job, "model", ""), job_get(job, "experiment", ""), variant, grid)
         # `from`/`to` are NULL for a year-less `fpattern` (no "<year>"/"<from>"/"<to>" placeholder) -- just
         # omit the "_<from>-<to>" segment then, rather than requiring `fout` to be set explicitly
         fout <- paste0(pathout, "/", paste(segs[nzchar(segs)], collapse="_"), if (!is.null(from) && !is.null(to)) paste0("_", from, "-", to), ".nc")
