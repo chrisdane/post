@@ -1,6 +1,6 @@
 # r
 
-# Plots of the LPJ-GUESS carbon time series made by namelist.post_lpj_carbon.r.
+# Plots of the LPJ-GUESS carbon time series made by namelist.post_lpj_spinup.r.
 
 force <- T # redo existing fout
 
@@ -17,21 +17,22 @@ if (grepl("levante|^l[0-9]{5}", hostname)) { # levante; compute nodes: l12345
 
 #####################################################################################################
 
-# experiments as in namelist.post_lpj_carbon.r; overlaid in the per-variable plots
+# experiments as in namelist.post_lpj_spinup.r; overlaid in the per-variable plots
 experiments <- list(
     #list(experiment="pi_noxios", from=1850, to=1858, col="black")
     #list(experiment="AWI-ESM3-CC-LR-CMIP7-Spinup", from=1850, to=2229, col="gray")
     #,list(experiment="AWI-ESM3-CC-LR-CMIP7-Spinup_v351_from2230", from=2230, to=2389, col="black") # from: 2230
-    list(experiment="AE3CC_pi", from=1850, to=2649, col="black")
+    list(experiment="AE3CC_pi", from=1850, to=2849, col="black") # complete: 1850-2849
+    #list(experiment="AWI-ESM3-CC-LR-CMIP7-ED-Spinup_from2850", from=2850, to=2989, col="black")
 )
 
-# output variable of namelist.post_lpj_carbon.r and its <dtin> in the post.r file name
+# output variable of namelist.post_lpj_spinup.r and its <dtin> in the post.r file name
 # ("year": annual output of lpj_guess or annual mean of a monthly series)
 vars <- list(
     list(v="cLandYr_yearly", dt="year", unit="PgC"), list(v="cFluxYr_yearly", dt="year", unit="PgC/yr"), list(v="cLand_yearly", dt="year", unit="PgC"),
     list(v="cflux_NEE", dt="year", unit="PgC/yr"), list(v="wetlandCH4_monthly", dt="year", unit="PgC/yr"),
     list(v="cVeg_yearly", dt="year", unit="PgC"), list(v="cLitter_yearly", dt="year", unit="PgC"), list(v="cSoil_yearly", dt="year", unit="PgC"), list(v="cProduct_yearly", dt="year", unit="PgC"),
-    list(v="cflux_Soil", dt="year", unit="PgC/yr"), list(v="cflux_Fire", dt="year", unit="PgC/yr") # anpp = cflux_Veg -- not its own post file (job commented out in namelist.post_lpj_carbon.r)
+    list(v="cflux_Soil", dt="year", unit="PgC/yr"), list(v="cflux_Fire", dt="year", unit="PgC/yr") # anpp = cflux_Veg -- not its own post file (job commented out in namelist.post_lpj_spinup.r)
 )
 if (T) {
     for (v in c("cLand", "cLand1st", "cLeaf", "cLitter", "cLitterCwd", "cLitterSubSurf", "cLitterSurf", "cOther", "cProduct", "cRoot",

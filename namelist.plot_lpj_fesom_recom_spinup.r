@@ -1,7 +1,7 @@
 # r
 
 # Land + ocean carbon budget from lpj_guess and recom, without the atmosphere.
-# Needs the derived series of namelist.plot_lpj_carbon.r (dcLandDt_yearly) and namelist.plot_recom_carbon.r (dcOceanDt): run these first.
+# Needs the derived series of namelist.plot_lpj_spinup.r (dcLandDt_yearly) and namelist.plot_fesom_recom_spinup.r (dcOceanDt): run these first.
 
 force <- T # redo existing fout
 
@@ -22,7 +22,8 @@ experiments <- list(
     #list(experiment="pi_noxios", from=1850, to=1858)
     #list(experiment="AWI-ESM3-CC-LR-CMIP7-Spinup", from=1850, to=2059, plot_to=1880)
     #list(experiment="AWI-ESM3-CC-LR-CMIP7-Spinup_v351_from2230", from=2230, to=2389) # from: 2230
-    list(experiment="AE3CC_pi", from=1850, to=2649)
+    list(experiment="AE3CC_pi", from=1850, to=2849) # complete: 1850-2849
+    #list(experiment="AWI-ESM3-CC-LR-CMIP7-ED-Spinup_from2850", from=2850, to=2989)
 )
 
 #####################################################################################################
@@ -40,13 +41,14 @@ plots <- list()
 if (T) { # per experiment: d(cLand + cOcean)/dt = -cFluxYr + CO2f + residual (PgC/yr, >0: into land/ocean; 1st year dropped)
     # land: dec 31 states and `cFluxYr` (the real coupled flux, "sent to openifs" -- unlike `cflux_NEE`, which is
     # reconstructed in LPJ-GUESS's own output code and never updated to include wetland CH4); ocean: annual means
-    # and the mean CO2f of the 2 years (see namelist.plot_recom_carbon.r)
+    # and the mean CO2f of the 2 years (see namelist.plot_fesom_recom_spinup.r)
     for (exp in experiments) {
-        need <- ppost(c(fin_lpj("dcLandDt_yearly", exp), fin_recom("dcOceanDt", exp)))
-        if (!all(file.exists(need))) stop("missing ", paste(need[!file.exists(need)], collapse=", "), "; run namelist.plot_lpj_carbon.r and namelist.plot_recom_carbon.r first")
-        cmds <- list(dcLandOceanDt=paste0("-add ", need[1], " ", need[2]),
+        exp_recom <- exp
+        need <- ppost(c(fin_lpj("dcLandDt_yearly", exp), fin_recom("dcOceanDt", exp_recom)))
+        if (!all(file.exists(need))) stop("missing ", paste(need[!file.exists(need)], collapse=", "), "; run namelist.plot_lpj_spinup.r and namelist.plot_fesom_recom_spinup.r first")
+        cmds <- list(dcLandOceanDt=paste0("-add ", need[1], " -selyear,", exp$from, "/", exp$to, " ", need[2]),
                      cLandOceanBudgetResidual=paste0("-sub -add ", ppost(fin_both("dcLandOceanDt", exp)), " -seltimestep,2/-1 ", ppost(fin_lpj("cFluxYr_yearly", exp)),
-                                                     " -runmean,2 ", ppost(fin_recom("CO2f", exp))))
+                                                     " -runmean,2 -selyear,", exp$from, "/", exp$to, " ", ppost(fin_recom("CO2f", exp_recom))))
         for (v in names(cmds)) { # in this order: the residual needs the sum
             f <- ppost(fin_both(v, exp))
             if (force || !file.exists(f)) {
@@ -60,9 +62,9 @@ if (T) { # per experiment: d(cLand + cOcean)/dt = -cFluxYr + CO2f + residual (Pg
             datas=list(
                 list(fin=ppost(fin_both("dcLandOceanDt", exp)), label="d(cLand + cOcean)/dt", col="black", lwd=2),
                 list(fin=ppost(fin_lpj("dcLandDt_yearly", exp)), label="d(cLand_yearly)/dt", col=comp_cols[4]),
-                list(fin=ppost(fin_recom("dcOceanDt", exp)), label="d(cOcean)/dt", col=comp_cols[3]),
+                list(fin=ppost(fin_recom("dcOceanDt", exp_recom)), label="d(cOcean)/dt", col=comp_cols[3]),
                 list(fin=ppost(fin_lpj("cFluxYr_yearly", exp)), fac=-1, label="-cFluxYr_yearly (lpj)", col=comp_cols[4], lty=2),
-                list(fin=ppost(fin_recom("CO2f", exp)), label="CO2f (recom)", col=comp_cols[3], lty=2),
+                list(fin=ppost(fin_recom("CO2f", exp_recom)), label="CO2f (recom)", col=comp_cols[3], lty=2),
                 list(fin=ppost(fin_both("cLandOceanBudgetResidual", exp)), label="residual", col="red", lwd=2),
                 list(fin=ppost(fin_lpj("wetlandCH4_monthly", exp)), fac=-1, label="-wetland CH4 (as C)", col=comp_cols[8], lty=2)
             ),
@@ -76,12 +78,13 @@ if (T) { # per experiment: d(cLand + cOcean)/dt = -cFluxYr + CO2f + residual (Pg
 
 if (T) { # per experiment: -cFluxYr_yearly (lpj) + CO2f (recom) and their sum (sanity-check plot; sum post-processed like the other derived vars)
     for (exp in experiments) {
-        need <- ppost(c(fin_lpj("cFluxYr_yearly", exp), fin_recom("CO2f", exp)))
+        exp_recom <- exp
+        need <- ppost(c(fin_lpj("cFluxYr_yearly", exp), fin_recom("CO2f", exp_recom)))
         if (!all(file.exists(need))) stop("missing ", paste(need[!file.exists(need)], collapse=", "))
         f <- ppost(fin_both("sumNegCFluxYrCO2f", exp))
         if (force || !file.exists(f)) {
             dir.create(dirname(f), recursive=T, showWarnings=F)
-            cmd <- paste0("cdo -O -s -setname,sumNegCFluxYrCO2f -add -mulc,-1 ", need[1], " ", need[2], " ", f) # -cFluxYr_yearly + CO2f
+            cmd <- paste0("cdo -O -s -setname,sumNegCFluxYrCO2f -add -mulc,-1 ", need[1], " -selyear,", exp$from, "/", exp$to, " ", need[2], " ", f) # -cFluxYr_yearly + CO2f (clipped to lpj's range)
             message("run `", cmd, "` ...")
             if (system(cmd) != 0) stop("cdo failed")
         }

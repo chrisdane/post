@@ -6,9 +6,14 @@
 #
 # job fields ([o]: optional):
 #   pathin     input dir, searched recursively; brace alternatives allowed, e.g. ".../outdata/{echam,jsbach}"
-#   fpattern   input file pattern with "<year>", "<year>"+"<mon>", "<from>"+"<to>", or none of these (a
-#              fixed file or glob with no year matching at all -- then `fout` must be given explicitly,
-#              since there is no `from`-`to` to auto-name it with); "*" allowed;
+#   fpattern   input file pattern with "<year>", "<year>"+"<mon>", "<year>"+"<doy>" (day-of-year, e.g.
+#              "<year><doy>" = "2003001"), "<from>"+"<to>", or
+#              "<year_from>"+"<mon_from>"+"<day_from>"+"<year_to>"+"<mon_to>"+"<day_to>" (a chunk file's 2
+#              full dates, by calendar day) or "<year_from>"+"<doy_from>"+"<year_to>"+"<doy_to>" (same, by
+#              day-of-year) -- the "_from"/"_to" tags may be given in any order in the actual file name
+#              (even with no separator between them, e.g. "<year_from><doy_from><year_to><doy_to>"), or
+#              none of these (a fixed file or glob with no year matching at all -- then `fout` must be
+#              given explicitly, since there is no `from`-`to` to auto-name it with); "*" allowed;
 #              may include trailing dir levels, e.g. "<year>0101-<year>1231/cLand_yearly.nc"
 #   from, to   [o] year range; default: range of the found files; not applicable (and not allowed) for a
 #              year-less `fpattern`
@@ -26,6 +31,9 @@
 #   code       [o] cdo code table (`cdo -t`), or a pattern like fpattern
 #   cdo_pre    [o] cdo operators before `mode`, e.g. "-remapycon,r180x90 -setgrid,mesh.nc"
 #   cdo_post   [o] cdo operators after `mode`, e.g. "-setunit,ppm -mulc,2"; run per chunk if the files are split
+#   env        [o] named list of env var(s) to set for this job's own cdo calls only, e.g. list(REMAP_AREA_MIN="0.5")
+#              -- scoped to this job's own forked worker (or, with `mc_cores` = 1, restored via `on.exit()`
+#              right after this job finishes either way) so it never leaks into any other job
 #   setup      model setup, e.g. "AWI-ESM-1-REcoM"
 #   model      [o] model component, e.g. "recom"
 #   experiment [o] e.g. "esm-ssp585"
@@ -67,7 +75,7 @@ if (!user_set("jobs")) stop("must provide a `jobs` list before sourcing post.r; 
 
 # every job a named list of known fields
 known_fields <- c("pathin", "fpattern", "from", "to", "varnamein", "varnameout",
-                  "mode", "mode_name", "mode_args", "area", "dtin", "level", "levidx", "code", "cdo_pre", "cdo_post",
+                  "mode", "mode_name", "mode_args", "area", "dtin", "level", "levidx", "code", "cdo_pre", "cdo_post", "env",
                   "setup", "model", "experiment", "variant", "grid", "pathout", "fout", "do")
 if (!is.list(jobs) || length(jobs) == 0) stop("`jobs` must be a non-empty list of jobs")
 for (jobi in seq_along(jobs)) {
@@ -125,6 +133,10 @@ run_cmd <- function(cmd, files=NULL) {
 mode_to_calc <- function(mode, mode_args) {
     if (mode == "select") "" else paste0("-", mode, if (nzchar(mode_args)) paste0(",", mode_args) else "")
 }
+# `level`, e.g. "0,50,100,200,500,1000" or (some datasets' own non-standard z-axis) "45.0052109,...", as a
+# short `fout` filename token -- rounded to the nearest whole depth (cosmetic only: the exact `level`
+# string above is what's actually passed to cdo's `-select,...,level=`, unaffected by this)
+level_fout_tag <- function(level) paste(round(as.numeric(strsplit(level, ",", fixed=T)[[1]])), collapse="-")
 # year filter only for "<from>"/"<to>" chunk files; with "<year>" files it can crash cdo when chunked
 sel_op <- function(varnamein, level, levidx, from, to, needs_year_filter) {
     if (nzchar(level) && nzchar(levidx)) stop("`level` and `levidx` are both set -- give one or the other, not both")
@@ -134,10 +146,20 @@ sel_op <- function(varnamein, level, levidx, from, to, needs_year_filter) {
 }
 
 # temporal frequency of the input: median time step of the 1st file, else ntime*nfiles/nyears
-get_dt_from_file <- function(files, from, to) {
+get_dt_from_file <- function(files, from, to, jobi=NULL) {
+    # a single time step overall (e.g. glodap, de_boyer_montegut_etal_2023: 1 file, broken/absent time
+    # axis, no `from`/`to` given) has no interval to measure a frequency from at all -- checked first and
+    # unconditionally (not gated behind `from`/`to` like tier 2 below, which also reuses this same `ntime1`)
+    # so this doesn't fall through to the less informative "unknown"; fallback label is "<ntime>nt"
+    cmd <- paste0(cdo, " --pedantic -s ntime ", files[1])
+    message("run `", cmd, "` ...")
+    ntime1 <- suppressWarnings(as.integer(system(cmd, intern=T)))
+    ntime_total <- if (length(ntime1) == 1 && !is.na(ntime1)) ntime1*length(files) else NA_integer_
+    if (!is.na(ntime_total) && ntime_total <= 1) return(paste0(ntime_total, "nt"))
+
     steps_per_year <- NA_real_
 
-    cmd <- paste0(cdo, " -s showtimestamp ", files[1])
+    cmd <- paste0(cdo, " --pedantic -s showtimestamp ", files[1])
     message("run `", cmd, "` ...")
     ts <- suppressWarnings(system(cmd, intern=T))
     ts <- trimws(strsplit(paste(ts, collapse=" "), "[[:space:]]+")[[1]])
@@ -148,41 +170,56 @@ get_dt_from_file <- function(files, from, to) {
         if (step_days > 0) steps_per_year <- 365.25/step_days
     }
 
-    if (is.na(steps_per_year) && !is.null(from) && !is.null(to)) { # tier 2: 1st file's ntime * nfiles, over the requested years (needs a year range)
-        cmd <- paste0(cdo, " -s ntime ", files[1])
-        message("run `", cmd, "` ...")
-        ntime1 <- suppressWarnings(as.integer(system(cmd, intern=T)))
+    if (is.na(steps_per_year) && !is.null(from) && !is.null(to) && !is.na(ntime_total)) { # tier 2: ntime*nfiles, over the requested years (needs a year range)
         n_years <- to - from + 1
-        if (length(ntime1) == 1 && !is.na(ntime1) && ntime1 > 0 && n_years > 0) {
-            steps_per_year <- ntime1*length(files)/n_years
-        }
+        if (n_years > 0) steps_per_year <- ntime_total/n_years
     }
     if (is.na(steps_per_year) || steps_per_year <= 0) return("unknown")
 
-    known <- c(year=1, mon=12, day=365.25, "6hr"=4*365.25, "3hr"=8*365.25, hr=24*365.25)
+    known <- c(year=1, mon=12, week=365.25/7, "8day"=365.25/8, day=365.25, "6hr"=4*365.25, "3hr"=8*365.25, hr=24*365.25)
     ratios <- abs(log(steps_per_year/known))
     besti <- which.min(ratios)
-    if (ratios[besti] <= log(1.15)) names(known)[besti] else paste0(round(steps_per_year), "ts_yr-1")
+    if (ratios[besti] <= log(1.15)) {
+        names(known)[besti]
+    } else {
+        label <- paste0(round(steps_per_year), "nt_yr-1")
+        warning(if (!is.null(jobi)) paste0("job ", jobi, ": ") else "", "`dt` unknown/not implemented: ", round(steps_per_year, 2),
+                " steps/year did not match any of known = ", paste(names(known), collapse=","), " within tolerance -- ",
+                "using fallback label \"", label, "\"; add it to `known` in get_dt_from_file() if this is a real recurring frequency",
+                call.=F, immediate.=T)
+        label
+    }
 } # get_dt_from_file
 
 # TRUE if `f` is a time series (1 grid point and 1 level for every variable)
 # with more time steps than years, i.e. finer than annual
 is_subannual_timeseries <- function(f) {
     cdo_int <- function(op) {
-        cmd <- paste0(cdo, " -s ", op, " ", f)
+        cmd <- paste0(cdo, " --pedantic -s ", op, " ", f)
         message("run `", cmd, "` ...")
-        suppressWarnings(as.integer(system(cmd, intern=T)))
+        res <- suppressWarnings(as.integer(system(cmd, intern=T)))
+        message("--> ", op, " = ", paste(res, collapse=" "))
+        res
     }
-    ngp <- cdo_int("ngridpoints")
-    nlev <- cdo_int("nlevel")
+    not_subannual <- function() { message("--> not a sub-annual time series"); FALSE }
+    # cheapest/most discriminating check first, each short-circuiting the rest: most fout's aren't even
+    # a time series at all (ntime <= 1), and most that are aren't a single point/level (ngridpoints/
+    # nlevel != 1) -- only a genuine scalar time series candidate needs the full showyear comparison
     ntime <- cdo_int("ntime")
-    cmd <- paste0(cdo, " -s showyear ", f)
+    if (length(ntime) != 1 || is.na(ntime) || ntime <= 1) return(not_subannual())
+    ngp <- cdo_int("ngridpoints")
+    if (length(ngp) == 0 || anyNA(ngp) || any(ngp != 1)) return(not_subannual())
+    nlev <- cdo_int("nlevel")
+    if (length(nlev) == 0 || anyNA(nlev) || any(nlev != 1)) return(not_subannual())
+    cmd <- paste0(cdo, " --pedantic -s showyear ", f)
     message("run `", cmd, "` ...")
     years <- suppressWarnings(system(cmd, intern=T))
     years <- unique(strsplit(trimws(paste(years, collapse=" ")), "[[:space:]]+")[[1]])
-    length(ngp) > 0 && !anyNA(ngp) && all(ngp == 1) &&
-        length(nlev) > 0 && !anyNA(nlev) && all(nlev == 1) &&
-        length(ntime) == 1 && !is.na(ntime) && ntime > length(years)
+    years_head <- utils::head(years, 5)
+    message("--> showyear = ", paste(years_head, collapse=" "), if (length(years) > length(years_head)) paste0(" ... (", length(years), " total)"))
+    res <- ntime > length(years)
+    message("--> ", if (res) "sub-annual" else "not a sub-annual", " time series")
+    res
 } # is_subannual_timeseries
 
 # escape regex metacharacters
@@ -250,27 +287,71 @@ find_input_files <- function(pathin, fpattern, from, to, jobi) {
     # with "/" in `fpattern`, match it against the last `nparts` path components
     nparts <- length(strsplit(fpattern, "/", fixed=T)[[1]])
     path_tail <- function(f) vapply(strsplit(f, "/", fixed=T), function(p) paste(utils::tail(p, nparts), collapse="/"), character(1))
-    is_year <- grepl("<year>", fpattern, fixed=T)
-    has_mon <- grepl("<mon>", fpattern, fixed=T)
-    is_range <- grepl("<from>", fpattern, fixed=T) && grepl("<to>", fpattern, fixed=T)
-    is_static <- !is_year && !is_range # no "<year>"/"<from>"/"<to>" at all -- a fixed file or glob, no year matching
+    has_tag <- function(tag) grepl(tag, fpattern, fixed=T)
+    # "<year_from>"/"<year_to>" etc. (not a repeated "<year>") -- the 2 dates of a chunk file are
+    # independent values (can genuinely differ, e.g. a file straddling a year boundary), so naming them
+    # distinctly avoids relying on (and obscuring) their left-to-right order in `fpattern`
+    is_daterange <- has_tag("<year_from>") && has_tag("<mon_from>") && has_tag("<day_from>") &&
+                     has_tag("<year_to>") && has_tag("<mon_to>") && has_tag("<day_to>") # e.g. "<year_from><mon_from><day_from>-<year_to><mon_to><day_to>"
+    is_doyrange <- has_tag("<year_from>") && has_tag("<doy_from>") && has_tag("<year_to>") && has_tag("<doy_to>") &&
+                   !has_tag("<mon_from>") && !has_tag("<day_from>") # e.g. "<year_from><doy_from><year_to><doy_to>"
+    is_rangepair <- is_daterange || is_doyrange
+    rangepair_tags <- c("<year_from>", "<mon_from>", "<day_from>", "<doy_from>", "<year_to>", "<mon_to>", "<day_to>", "<doy_to>")
+    if (!is_rangepair && any(vapply(rangepair_tags, has_tag, logical(1)))) {
+        stop("job ", jobi, "'s `fpattern` = \"", fpattern, "\" uses some but not all of \"<year_from>\"/\"<mon_from>\"/\"<day_from>\"/",
+             "\"<year_to>\"/\"<mon_to>\"/\"<day_to>\" (a calendar-day range) or \"<year_from>\"/\"<doy_from>\"/\"<year_to>\"/\"<doy_to>\" ",
+             "(a day-of-year range) -- give the complete set for whichever of the 2 forms is meant")
+    }
+    is_year <- !is_rangepair && has_tag("<year>")
+    has_mon <- !is_rangepair && has_tag("<mon>")
+    has_doy <- !is_rangepair && has_tag("<doy>")
+    is_range <- !is_rangepair && has_tag("<from>") && has_tag("<to>")
+    is_static <- !is_rangepair && !is_year && !is_range # no "<year>"/"<from>"/"<to>" at all -- a fixed file or glob, no year matching
     if (has_mon && !is_year) {
         stop("job ", jobi, "'s `fpattern` = \"", fpattern, "\" has a \"<mon>\" placeholder without a \"<year>\" placeholder; ",
              "\"<mon>\" is only supported combined with \"<year>\"")
     }
-    if (is_static && (!is.null(from) || !is.null(to))) {
-        stop("job ", jobi, "'s `fpattern` = \"", fpattern, "\" has no \"<year>\"/\"<from>\"/\"<to>\" placeholder, so `from`/`to` do not apply -- remove them from the job")
+    if (has_doy && !is_year) {
+        stop("job ", jobi, "'s `fpattern` = \"", fpattern, "\" has a \"<doy>\" placeholder without a \"<year>\" placeholder; ",
+             "\"<doy>\" is only supported combined with \"<year>\"")
+    }
+    if (has_mon && has_doy) {
+        stop("job ", jobi, "'s `fpattern` = \"", fpattern, "\" has both \"<mon>\" and \"<doy>\" placeholders -- give one or the other, not both")
+    }
+    if (is_static && is.null(from) != is.null(to)) { # one given without the other: nothing to derive the missing one from here
+        stop("job ", jobi, "'s `fpattern` = \"", fpattern, "\" has no \"<year>\"/\"<from>\"/\"<to>\" placeholder, so `from`/`to` ",
+             "can't be derived -- give both or neither")
     }
 
-# regex from fpattern: <year>, <from>, <to> --> [0-9]+; <mon> --> [0-9]{2}
-    if (is_year && has_mon) {
-# capture group order of year and month
+    # regex from fpattern: <year>, <from>, <to> --> [0-9]+; <mon>/<day>/<doy> fixed-width so back-to-back
+    # digit-only placeholders (e.g. "<year_from><doy_from><year_to><doy_to>", no separator) stay unambiguous.
+    # Capture group order follows wherever each tag actually sits in `fpattern` (not a fixed order), found
+    # by their position in the raw string before substitution.
+    if (is_rangepair) {
+        tags <- if (is_daterange) c("<year_from>", "<mon_from>", "<day_from>", "<year_to>", "<mon_to>", "<day_to>") else
+            c("<year_from>", "<doy_from>", "<year_to>", "<doy_to>")
+        tags <- tags[order(vapply(tags, function(t) regexpr(t, fpattern, fixed=T), integer(1)))] # left-to-right occurrence = capture group order
+        group <- function(tag) match(tag, tags) + 1L # +1: regexec/regmatches group 1 is the whole match
+        re <- regex_escape(fpattern)
+        for (tag in tags) re <- sub(tag, if (grepl("day|mon", tag)) "([0-9]{2})" else if (grepl("doy", tag)) "([0-9]{3})" else "([0-9]{4})", re, fixed=T)
+        re <- paste0("^", re, "$")
+    } else if (is_year && has_mon) {
+        # capture group order of year and month
         year_before_mon <- regexpr("<year>", fpattern, fixed=T) < regexpr("<mon>", fpattern, fixed=T)
         year_group <- if (year_before_mon) 2 else 3
         mon_group <- if (year_before_mon) 3 else 2
         re <- paste0("^", regex_escape(fpattern), "$")
         re <- sub("<year>", "([0-9]+)", re, fixed=T)
         re <- sub("<mon>", "([0-9]{2})", re, fixed=T)
+    } else if (is_year && has_doy) {
+        # capture group order of year and day-of-year; <doy>'s fixed "{3}" width (as in the rangepair case
+        # above) keeps this unambiguous even with no separator between "<year>" and "<doy>"
+        year_before_doy <- regexpr("<year>", fpattern, fixed=T) < regexpr("<doy>", fpattern, fixed=T)
+        year_group <- if (year_before_doy) 2 else 3
+        doy_group <- if (year_before_doy) 3 else 2
+        re <- paste0("^", regex_escape(fpattern), "$")
+        re <- sub("<year>", "([0-9]+)", re, fixed=T)
+        re <- sub("<doy>", "([0-9]{3})", re, fixed=T)
     } else if (is_year) {
         re <- paste0("^", sub("<year>", "([0-9]+)", regex_escape(fpattern), fixed=T), "$")
     } else if (is_range) {
@@ -280,10 +361,10 @@ find_input_files <- function(pathin, fpattern, from, to, jobi) {
     } else { # is_static
         re <- paste0("^", regex_escape(fpattern), "$")
     }
-# other <...> tags: wildcard
+    # other <...> tags: wildcard
     re <- gsub("<[^<>]*>", ".*", re)
 
-# "*" before a placeholder must not end in a digit; non-capturing, so perl=T below
+    # "*" before a placeholder must not end in a digit; non-capturing, so perl=T below
     re <- gsub("\\\\\\*(?=\\(\\[0-9\\])", "(?:.*[^0-9])?", re, perl=T)
     re <- gsub("\\*", ".*", re, fixed=T)
 
@@ -291,7 +372,12 @@ find_input_files <- function(pathin, fpattern, from, to, jobi) {
     # with a capturing copy (same matches), then keep the exact perl matches
     re_tre <- gsub("(?:", "(", re, fixed=T)
     if (nparts > 1) re_tre <- paste0("^", sub(".*/", "", re_tre)) # list.files() matches the basename only
-    pathins <- brace_expand(pathin)
+    # normalizePath() here, not just path.expand(): dir.exists() below expands "~" internally and resolves
+    # symlinks for its own check, but the `find` call further down (via shQuote()) does neither -- in
+    # particular, `find <dir>` does not descend into `<dir>` at all when `<dir>` itself (its final path
+    # component) is a symlink, unlike one in the middle of the path, which is transparently followed; several
+    # datasets' `pathin` here are exactly that (e.g. a leaf "data" symlink into /albedo/work/.../data/<setup>)
+    pathins <- normalizePath(brace_expand(pathin), mustWork=F)
     missing_dirs <- pathins[!dir.exists(pathins)]
     if (length(missing_dirs) > 0) message("--> `pathin` director", if (length(missing_dirs) == 1) "y" else "ies",
                                           " not found --> skip:\n", paste(missing_dirs, collapse="\n"))
@@ -323,9 +409,67 @@ find_input_files <- function(pathin, fpattern, from, to, jobi) {
     from_given <- !is.null(from)
     to_given <- !is.null(to)
 
+    if (is_rangepair) {
+        tag_desc <- if (is_daterange) "\"<year_from><mon_from><day_from>\"/\"<year_to><mon_to><day_to>\"" else "\"<year_from><doy_from>\"/\"<year_to><doy_to>\""
+        mm <- regmatches(all_basenames, regexec(re, all_basenames, perl=T))
+        val <- function(tag) vapply(mm, `[`, character(1), group(tag))
+        if (is_daterange) {
+            file_from <- as.Date(paste(val("<year_from>"), val("<mon_from>"), val("<day_from>"), sep="-"))
+            file_to <- as.Date(paste(val("<year_to>"), val("<mon_to>"), val("<day_to>"), sep="-"))
+        } else { # is_doyrange
+            file_from <- as.Date(paste0(val("<year_from>"), "-01-01")) + (as.integer(val("<doy_from>")) - 1L)
+            file_to <- as.Date(paste0(val("<year_to>"), "-01-01")) + (as.integer(val("<doy_to>")) - 1L)
+        }
+
+        # same date range twice: ambiguous
+        key <- paste(file_from, file_to)
+        dup <- key %in% key[duplicated(key)]
+        if (any(dup)) {
+            stop("job ", jobi, ": ambiguous -- more than 1 file found recursively under \"", pathin, "\" for the same date range, e.g.:\n",
+                 paste(all_files[dup], collapse="\n"))
+        }
+
+        if (!from_given || !to_given) {
+            # derive missing bound(s) (as years) from the found chunks' calendar dates
+            if (!from_given) from <- as.integer(format(min(file_from), "%Y"))
+            if (!to_given) to <- as.integer(format(max(file_to), "%Y"))
+            message("--> `from`/`to` not (both) given --> derived from found ", tag_desc, " date range files: ", from, "-", to)
+        }
+        from_date <- as.Date(paste0(from, "-01-01")); to_date <- as.Date(paste0(to, "-12-31"))
+        keep <- file_to >= from_date & file_from <= to_date # overlaps the (given or derived) requested range
+        if (!any(keep)) {
+            stop("job ", jobi, ": found ", length(all_files), " file(s) via ", tag_desc, " date ranges, but none overlap the requested range ",
+                 from, "-", to, "; found range(s): ", paste(paste0(file_from, " to ", file_to), collapse=", "))
+        }
+        ord <- order(file_from[keep])
+        files <- all_files[keep][ord]
+        file_from <- file_from[keep][ord]
+        file_to <- file_to[keep][ord]
+
+        # a derived (not explicitly given) bound only has to be gapless over the data's own span -- a product
+        # starting/ending mid-year (e.g. ongoing satellite data) has a genuinely partial 1st/last calendar
+        # year, which isn't a gap; an explicitly given `from`/`to` year is still checked for full coverage
+        check_from <- if (from_given) from_date else max(from_date, min(file_from))
+        check_to <- if (to_given) to_date else min(to_date, max(file_to))
+        covered <- unique(unlist(Map(function(a, b) seq(a, b, by="day"), file_from, file_to)))
+        missing_days <- setdiff(seq(check_from, check_to, by="day"), covered)
+        if (length(missing_days) > 0) {
+            warning("job ", jobi, ": file(s) found via ", tag_desc, " date ranges do not fully cover ",
+                    if (from_given && to_given) "the requested range " else "their own span ", format(check_from), " to ", format(check_to),
+                    "; missing day(s) ", format(min(missing_days)), " to ", format(max(missing_days)),
+                    " (found date range(s): ", paste(paste0(file_from, " to ", file_to), collapse=", "), ") -- continuing with the gap(s)",
+                    call.=F, immediate.=T)
+        }
+
+        message("--> found ", length(files), " file(s) via ", tag_desc, " date ranges covering ", from, "-", to,
+                " (date range(s): ", paste(paste0(file_from, " to ", file_to), collapse=", "), ")")
+        print_head_tail(files)
+        return(list(files=files, from=from, to=to, needs_year_filter=T)) # a chunk file may cover *more* days than requested
+    }
+
     if (is_year && has_mon) {
         if (!from_given || !to_given) {
-# derive from/to from the found files; same year+month twice: ambiguous
+            # derive from/to from the found files; same year+month twice: ambiguous
             mm <- regmatches(all_basenames, regexec(re, all_basenames, perl=T))
             file_years <- as.integer(vapply(mm, `[`, character(1), year_group))
             file_mons <- as.integer(vapply(mm, `[`, character(1), mon_group))
@@ -344,7 +488,7 @@ find_input_files <- function(pathin, fpattern, from, to, jobi) {
         combos <- expand.grid(mon=1:12, year=years)
         files <- rep(NA_character_, nrow(combos))
         missing <- character(0)
-# match by the year/month parsed from the names
+        # match by the year/month parsed from the names
         mm <- regmatches(all_basenames, regexec(re, all_basenames, perl=T))
         all_years <- as.integer(vapply(mm, `[`, character(1), year_group))
         all_mons <- as.integer(vapply(mm, `[`, character(1), mon_group))
@@ -372,9 +516,39 @@ find_input_files <- function(pathin, fpattern, from, to, jobi) {
         return(list(files=files, from=from, to=to, needs_year_filter=F)) # each file already exactly matches its own year+month
     }
 
+    if (is_year && has_doy) {
+        # unlike "<year>"+"<mon>" above, day-of-year values aren't a fixed, enumerable 1:12 set (e.g.
+        # monthly files keyed by their 1st day's doy, which shifts by 1 in leap years) -- so this just takes
+        # whatever's found within `from`-`to`, sorted chronologically, with no "expected complete grid" check
+        mm <- regmatches(all_basenames, regexec(re, all_basenames, perl=T))
+        file_years <- as.integer(vapply(mm, `[`, character(1), year_group))
+        file_doys <- as.integer(vapply(mm, `[`, character(1), doy_group))
+        key <- paste(file_years, file_doys)
+        dup <- key %in% key[duplicated(key)]
+        if (any(dup)) {
+            stop("job ", jobi, ": ambiguous -- more than 1 file found recursively under \"", pathin, "\" for the same year+day-of-year, e.g.:\n",
+                 paste(all_files[dup], collapse="\n"))
+        }
+        if (!from_given) from <- min(file_years)
+        if (!to_given) to <- max(file_years)
+        if (!from_given || !to_given) message("--> `from`/`to` not (both) given --> derived from found \"<year>\"+\"<doy>\" files: ", from, "-", to)
+
+        keep <- file_years >= from & file_years <= to
+        if (!any(keep)) {
+            stop("job ", jobi, ": found ", length(all_files), " file(s) via \"<year>\"+\"<doy>\", but none within the requested range ",
+                 from, "-", to, "; found year(s): ", paste(range(file_years), collapse="-"))
+        }
+        file_dates <- as.Date(paste0(file_years[keep], "-01-01")) + (file_doys[keep] - 1L)
+        ord <- order(file_dates)
+        files <- all_files[keep][ord]
+        message("--> found ", length(files), " file(s) via \"<year>\"+\"<doy>\" (", from, " to ", to, ")")
+        print_head_tail(files)
+        return(list(files=files, from=from, to=to, needs_year_filter=F)) # each file already exactly matches its own year+day-of-year
+    }
+
     if (is_year) {
         if (!from_given || !to_given) {
-# derive from/to from the found files
+            # derive from/to from the found files
             file_years <- as.integer(vapply(regmatches(all_basenames, regexec(re, all_basenames, perl=T)), `[`, character(1), 2))
             dup <- file_years %in% file_years[duplicated(file_years)]
             if (any(dup)) {
@@ -417,7 +591,7 @@ find_input_files <- function(pathin, fpattern, from, to, jobi) {
         file_from <- as.integer(vapply(m, `[`, character(1), 2))
         file_to <- as.integer(vapply(m, `[`, character(1), 3))
 
-# same chunk twice: ambiguous
+        # same chunk twice: ambiguous
         key <- paste(file_from, file_to)
         dup <- key %in% key[duplicated(key)]
         if (any(dup)) {
@@ -426,7 +600,7 @@ find_input_files <- function(pathin, fpattern, from, to, jobi) {
         }
 
         if (!from_given || !to_given) {
-# derive missing bound(s) from the found chunks
+            # derive missing bound(s) from the found chunks
             if (!from_given) from <- min(file_from)
             if (!to_given) to <- max(file_to)
             message("--> `from`/`to` not (both) given --> derived from found \"<from>\"/\"<to>\" files: ", from, "-", to)
@@ -455,9 +629,14 @@ find_input_files <- function(pathin, fpattern, from, to, jobi) {
         return(list(files=files, from=from, to=to, needs_year_filter=T)) # a chunk file may cover *more* years than requested
     }
 
-    if (is_static) { # no year matching/derivation/completeness check -- just whatever matched, sorted
-        message("--> found ", length(all_files), " file(s) via a static (year-less) `fpattern`")
-        return(list(files=all_files, from=NULL, to=NULL, needs_year_filter=F))
+    if (is_static) { # no year matching/derivation/completeness check across files -- just whatever matched,
+        # sorted. If `from`/`to` are given anyway (validated above to be both-or-neither), there's no
+        # per-file boundary to check them against, but they're still passed through as a `-select,...,
+        # year=from/to` filter (via `needs_year_filter`, same mechanism as the other branches) -- trusting
+        # the file's own internal time axis rather than file-level matching
+        message("--> found ", length(all_files), " file(s) via a static (year-less) `fpattern`",
+                if (!is.null(from)) paste0("; filtering to `from`/`to` = ", from, "-", to, " (no per-file check possible)"))
+        return(list(files=all_files, from=from, to=to, needs_year_filter=!is.null(from)))
     }
 } # find_input_files
 
@@ -534,7 +713,21 @@ run_job <- function(jobi) {
         return(list(jobi=jobi, status="not_done"))
     }
 
-# required fields
+    # `env`: set only for this job's own cdo calls (restored right after, even on error) -- with `mc_cores`
+    # > 1 this job already runs in its own forked child (see `run_job_captured()`/`mcparallel()` below), so
+    # restoring is only strictly needed for `mc_cores` = 1 (no fork boundary between jobs), but doing it
+    # unconditionally is simpler and correct either way
+    env <- job_get(job, "env")
+    if (!is.null(env)) {
+        old_env <- Sys.getenv(names(env), unset=NA, names=T)
+        on.exit({
+            for (n in names(env)) if (is.na(old_env[n])) Sys.unsetenv(n) else do.call(Sys.setenv, as.list(old_env[n]))
+        }, add=T)
+        do.call(Sys.setenv, env)
+        message("--> `env`: ", paste(paste0(names(env), "=", unlist(env)), collapse=", "))
+    }
+
+    # required fields
     required <- c("pathin", "fpattern", "mode", "setup")
     missing <- required[!sapply(required, function(f) !is.null(job_get(job, f)))]
     if (length(missing) > 0) stop("job ", jobi, " is missing required field(s): ", paste(missing, collapse=", "))
@@ -554,7 +747,7 @@ run_job <- function(jobi) {
     variant <- job_get(job, "variant", "r1i1p1f1")
     grid <- job_get(job, "grid", "gn")
 
-# input files, rediscovered for every job
+    # input files, rediscovered for every job
     message("run `find_input_files()` ...")
     found <- find_input_files(job_get(job, "pathin"), job_get(job, "fpattern"), job_get(job, "from"), job_get(job, "to"), jobi)
     if (is.null(found)) { # no input files
@@ -568,7 +761,7 @@ run_job <- function(jobi) {
 
     varnamein <- job_get(job, "varnamein")
     if (is.null(varnamein)) {
-        cmd <- paste0(cdo, " -s ", if (nzchar(codes)) paste0("-t ", codes, " -f nc ") else "", "showname ", files[1])
+        cmd <- paste0(cdo, " --pedantic -s ", if (nzchar(codes)) paste0("-t ", codes, " -f nc ") else "", "showname ", files[1])
         message("run `", cmd, "` ...")
         varnamein <- trimws(system(cmd, intern=T))
         varnamein <- strsplit(varnamein, "[[:space:]]+")[[1]][1] # take the 1st in case several
@@ -577,7 +770,7 @@ run_job <- function(jobi) {
     }
     varnameout <- job_get(job, "varnameout", varnamein)
 
-# append "/<setup>/<mode_name>/<varnameout>" unless already there
+    # append "/<setup>/<mode_name>/<varnameout>" unless already there
     pathout <- job_get(job, "pathout", pathin_base(job_get(job, "pathin")))
     pathout_parts <- strsplit(sub("/+$", "", pathout), "/")[[1]]
     required_tail <- c(job_get(job, "setup"), mode_name, varnameout)
@@ -586,7 +779,7 @@ run_job <- function(jobi) {
     }
     if (!dir.exists(pathout)) {
         message("`pathout` = \"", pathout, "\" does not exist --> create")
-# dir.create() only warns on failure
+        # dir.create() only warns on failure
         if (!dry && !dir.create(pathout, recursive=T) && !dir.exists(pathout)) {
             stop("job ", jobi, ": failed to create `pathout` = \"", pathout, "\" (see the warning above for the reason, ",
                  "e.g. a permission problem on one of its parent directories)")
@@ -595,8 +788,8 @@ run_job <- function(jobi) {
 
     fout_given <- job_get(job, "fout")
     if (is.null(fout_given)) {
-        dtin <- job_get(job, "dtin", get_dt_from_file(files, from, to))
-        depth <- if (nzchar(level)) gsub(",", "-", level, fixed=T) else if (nzchar(levidx)) paste0("idx", gsub(",", "-", levidx, fixed=T)) else ""
+        dtin <- job_get(job, "dtin", get_dt_from_file(files, from, to, jobi))
+        depth <- if (nzchar(level)) level_fout_tag(level) else if (nzchar(levidx)) paste0("idx", gsub(",", "-", levidx, fixed=T)) else ""
         segs <- c(varnameout, dtin, mode_name, depth, area, job_get(job, "setup"), job_get(job, "model", ""), job_get(job, "experiment", ""), variant, grid)
         # `from`/`to` are NULL for a year-less `fpattern` (no "<year>"/"<from>"/"<to>" placeholder) -- just
         # omit the "_<from>-<to>" segment then, rather than requiring `fout` to be set explicitly
@@ -637,7 +830,7 @@ run_job <- function(jobi) {
                 message("--> `fout_an` = \"", fout_an, "\" already exists and `force` = F --> skip")
             } else {
                 # monthly: weight each month by its number of days; else all steps equally
-                op_an <- if (get_dt_from_file(fout, from, to) == "mon") "yearmonmean" else "yearmean"
+                op_an <- if (get_dt_from_file(fout, from, to, jobi) == "mon") "yearmonmean" else "yearmean"
                 message("--> annual mean with `cdo ", op_an, "`")
                 fout_an_tmp <- paste0(fout_an, ".tmp_", Sys.getpid())
                 run_cmd(paste0(cdo_prefix(""), " ", op_an, " ", fout, " ", fout_an_tmp))
@@ -669,12 +862,55 @@ run_job_live <- function(jobi) {
     res
 }
 
-results <- if (mc_cores > 1) {
-    parallel::mclapply(seq_along(jobs), run_job_captured, mc.cores=mc_cores, mc.preschedule=F) # preschedule=F: job durations vary a lot (e.g. 2d vs 3d+vertint)
-} else {
-    lapply(seq_along(jobs), run_job_live)
+# bounded worker pool via mcparallel()/mccollect() instead of a single blocking mclapply() call: the
+# latter only returns (and only then lets the `cat()` below print anything) once *every* job has finished,
+# so with long/uneven job durations the log stays silent for the whole run instead of tracing progress.
+# This starts <= mc_cores children at a time (dynamic assignment as slots free up, i.e. the same
+# "jobs vary a lot in duration" reasoning as the old mc.preschedule=F) and prints/replaces each job's
+# captured output as soon as that job finishes, not after the whole batch.
+run_parallel_streaming <- function() {
+    queue <- seq_along(jobs)
+    children <- list(); child_jobi <- integer() # both keyed by pid (chr)
+    results <- vector("list", length(jobs))
+    start_next <- function() {
+        if (length(queue) == 0) return(invisible())
+        jobi <- queue[1]; queue <<- queue[-1]
+        job <- jobs[[jobi]]
+        # printed directly (not captured/buffered like the rest of the job's output), so it shows up the
+        # moment the worker is forked, not only once that worker's output is collected on completion
+        cat(">>> starting job ", jobi, "/", length(jobs), ": ", if (is.null(job_get(job, "varnamein"))) "<varnamein not given>" else job_get(job, "varnamein"),
+            " (setup = \"", job_get(job, "setup"), "\"", if (!is.null(job_get(job, "model"))) paste0(", model = \"", job_get(job, "model"), "\""),
+            ", mode = \"", job_get(job, "mode"), "\") from \"", job_get(job, "pathin"), "\" ...\n", sep="")
+        child <- parallel::mcparallel(run_job_captured(jobi))
+        pid <- as.character(child$pid)
+        children[[pid]] <<- child
+        child_jobi[pid] <<- jobi
+    }
+    for (i in seq_len(min(mc_cores, length(queue)))) start_next()
+    while (length(children) > 0) {
+        done <- parallel::mccollect(children, wait=F, timeout=1)
+        for (pid in names(done)) {
+            if (is.null(done[[pid]])) next # not finished yet
+            res <- done[[pid]]
+            cat(paste(res$out, collapse="\n"), "\n", sep="")
+            res$out <- character(0) # printed already -- avoid a 2nd print from the final `cat()` loop below
+            results[[child_jobi[[pid]]]] <- res
+            children[[pid]] <- NULL
+            child_jobi <- child_jobi[names(child_jobi) != pid]
+            start_next()
+        }
+    }
+    results
 }
-for (res in results) cat(paste(res$out, collapse="\n"), "\n", sep="") # print each job's captured output, in job order, not interleaved (`mc_cores` = 1: `res$out` is already empty, already printed live)
+
+results <- if (mc_cores > 1) {
+    run_parallel_streaming()
+} else {
+    lapply(seq_along(jobs), run_job_live) # `res$out` is already empty here -- printed live as it happened
+}
+for (res in results) cat(paste(res$out, collapse="\n"), "\n", sep="") # no-op for mc_cores > 1 (already streamed
+                                                                       # above, `res$out` cleared after); for
+                                                                       # mc_cores = 1 it was already empty too
 errored <- Filter(function(r) identical(r$status, "error"), results)
 if (length(errored) > 0) stop("job ", errored[[1]]$jobi, " failed: ", errored[[1]]$error)
 not_done <- sapply(Filter(function(r) identical(r$status, "not_done"), results), "[[", "jobi")

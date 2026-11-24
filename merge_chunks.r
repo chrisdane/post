@@ -1,7 +1,9 @@
 # r
 
 # merge post.r output files that differ only in "_<from>-<to>.nc" (e.g. after a run continued under another
-# `pathin`) into 1 file with `cdo mergetime`; only if the time axes have no gap and no overlap
+# `pathin`) into 1 file with `cdo mergetime`; only annual ("_year_" in the name) and gap-free (no gap, no
+# overlap in the time axes) groups are merged -- everything else (e.g. "_mon_" chunks, which can have only
+# 1 time record per file and so defeat the gap heuristic below) is skipped
 # `experiment_aliases`: [optional] list of sets of experiment names to treat as the same, e.g.
 #   list(c("AWI-ESM3-CC-LR-CMIP7-Spinup", "AWI-ESM3-CC-LR-CMIP7-Spinup_v351_from2230")); fout uses the 1st name
 # `expout`: [optional; required for > 1 set] experiment name in fout instead
@@ -11,6 +13,10 @@
 #   `Rscript -e 'ignore_modes <- c("select"); source("merge_chunks.r")' dir=/path/to/dir`
 
 library(ncdf4)
+
+# `message()`/`warning()`/uncaught `stop()` write to R's stderr "message" connection, not stdout -- redirect
+# it to stdout so that e.g. `Rscript merge_chunks.r ... > merge.log` captures everything, not only `print()`
+if (!interactive()) sink(stdout(), type="message")
 
 # ---- time axis helpers (copied from plot.r for consistency) ----
 known_time_dimnames <- c("time", "Time", "TIME", "mon")
@@ -54,7 +60,20 @@ read_time_bounds <- function(f) {
 user_set <- function(varname) exists(varname, where=globalenv(), inherits=F)
 
 # ---- "key=value" arguments; a repeated key collects all values ----
-cli_args <- commandArgs(trailingOnly=T)
+if (!interactive()) {
+    # run rm(list=ls()) before
+    cli_args <- commandArgs(trailingOnly=T)
+    #print(cli_args)
+} else if (interactive()) {
+    if (T) {
+        cli_args <- c("dir=/albedo/work/user/cdanek/post/AWI-ESM-3-REcoM/fldint",
+                      "exp=AWI-ESM3-CC-LR-CMIP7-Spinup,AWI-ESM3-CC-LR-CMIP7-Spinup_v351_from2230,AWI-ESM3-CC-LR-CMIP7-Spinup_v352_from2690",
+                      "expout=AE3CC_pi",
+                      "dry=T")
+    } else {
+        stop("asd")
+    }
+}
 cli <- list()
 if (length(cli_args) > 0) {
     is_kv <- grepl("^[A-Za-z_][A-Za-z0-9_]*=", cli_args)
@@ -146,8 +165,23 @@ for (seti in seq_along(experiment_aliases)) {
     for (member in set[order(-nchar(set))]) group_key <- gsub(member, canonical, group_key, fixed=T)
 }
 
+escape <- function(x) gsub("([][{}()+*^$|\\\\.?])", "\\\\\\1", x)
+
+if (length(expout) > 0) {
+    # a file whose name already carries 1 of the `expout` names is itself a previous merge *output*, not an
+    # input chunk (e.g. after a prior run already merged + renamed a group) -- exclude it so it is not fed
+    # back in as a "chunk" and wrongly flagged as overlapping its own (now possibly extended) source chunks
+    expout_re <- paste0("(^|_)(", paste(vapply(unique(expout), escape, character(1)), collapse="|"), ")(_|$)")
+    skip <- grepl(expout_re, base, perl=T)
+    if (any(skip)) {
+        message("--> ", sum(skip), " file(s) already carry an `expout` name (", paste(shQuote(unique(expout)), collapse=", "),
+                ") -- these are previous merge output(s), not input chunks -- ignore:\n", paste(files[skip], collapse="\n"))
+        files <- files[!skip]; base <- base[!skip]; from <- from[!skip]; to <- to[!skip]; dirs_of <- dirs_of[!skip]; group_key <- group_key[!skip]
+    }
+}
+if (length(files) == 0) quit(save="no", status=0)
+
 if (length(ignore_modes) > 0) {
-    escape <- function(x) gsub("([][{}()+*^$|\\\\.?])", "\\\\\\1", x)
     ignore_re <- paste0("(^|_)(", paste(vapply(ignore_modes, escape, character(1)), collapse="|"), ")(_|$)")
     skip <- grepl(ignore_re, base, perl=T)
     if (any(skip)) {
@@ -170,7 +204,12 @@ for (groupi in seq_along(groups)) {
     gfiles <- files[idx]; gfrom <- from[idx]; gto <- to[idx]; gdir <- dirs_of[idx][1]; gbase <- group_key[idx][1]
 
     message("\n", "group ", groupi, "/", length(groups), ": ", gbase, " (", length(idx), " chunk(s)) ...")
-    print(data.frame(from=gfrom, to=gto, file=basename(gfiles)))
+    print(data.frame(from=gfrom, to=gto, file=basename(gfiles)), width=500)
+
+    if (!grepl("(^|_)year(_|$)", gbase)) {
+        message("--> not an annual group (no \"_year_\" in the name) -- only annual chunks are merged -- skip this group")
+        next
+    }
 
     tb <- lapply(gfiles, read_time_bounds)
     tb_ok <- all(vapply(tb, `[[`, logical(1), "ok"))
@@ -181,11 +220,13 @@ for (groupi in seq_along(groups)) {
         if (any(overlap)) {
             message("--> chunk(s) overlap (e.g. ", gto[which(overlap)[1]], " >= ", gfrom[which(overlap)[1] + 1],
                     ") -- possibly already merged before, or genuinely overlapping -- skip this group")
+            #stop("asd") # debug
             next
         }
         gap <- gfrom[-1] > gto[-length(gto)] + 1L
         if (any(gap)) {
-            message("--> gap(s) in coverage (e.g. between ", gto[which(gap)[1]], " and ", gfrom[which(gap)[1] + 1], ") -- merging anyway")
+            message("--> gap(s) in coverage (e.g. between ", gto[which(gap)[1]], " and ", gfrom[which(gap)[1] + 1], ") -- skip this group")
+            next
         }
     } else {
         # order by the first time step
@@ -209,6 +250,7 @@ for (groupi in seq_along(groups)) {
             message("--> actual time steps overlap between \"", basename(gfiles[i]), "\" (ends ", format(as.POSIXct(lasts[i], origin="1970-01-01", tz="UTC")),
                     ") and \"", basename(gfiles[i+1]), "\" (starts ", format(as.POSIXct(firsts[i+1], origin="1970-01-01", tz="UTC")),
                     ") -- possibly already merged before, or genuinely overlapping -- skip this group")
+            #if (length(firsts) == 4) stop("asd2") # debug
             next
         }
         if (any(too_large)) {
