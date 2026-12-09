@@ -1,6 +1,5 @@
 # r
 
-#cdo <- "/sw/spack-levante/cdo-2.6.0-akkxhz/bin/cdo"
 #force <- T # redo existing fout
 mc_cores <- 8 # run jobs in parallel (shared login node -- stay moderate)
 cdo_nthreads <- 2
@@ -63,7 +62,8 @@ if (T) {
 
 #####################################################################################################
 
-if (F) { # levante
+hostname <- Sys.info()["nodename"]
+if (grepl("levante|^l[0-9]{5}", hostname)) { # levante; compute nodes: l12345
     experiments <- list(
         list(experiment="pi_noxios", pathin="/work/ab1095/a270073/out/awiesm3-v3.5.0-cc/pi_noxios/outdata/lpj_guess")
         #,list(experiment="pi_noxios_zstar", pathin="/work/ab1095/a270073/out/awiesm3-v3.5.0-cc/pi_noxios_zstar/outdata/lpj_guess")
@@ -72,21 +72,26 @@ if (F) { # levante
     flandarea <- "/work/ab1095/a270073/mesh/lpj/TCO95/landarea_remapcon_r360x180_destarea.nc"
     pathout <- "/work/ab1095/a270073/post"
 
-} else if (T) { # albedo
+} else if (grepl("albedo|^prod-[0-9]+$", hostname)) { # albedo; login nodes: albedo1/2; compute nodes: prod-123
+    cdo <- "/albedo/home/cdanek/sw/cdo/cdo-2.6.6_1/install/bin/cdo"
     experiments <- list(
-        # C-driven leg 1: 1850-2229
-        #list(experiment="AWI-ESM3-CC-LR-CMIP7-Spinup", pathin="/albedo/work/projects/p_awiesm3_cmip7/lahajd001/runtime/awiesm3-v3.5.0-cc/AWI-ESM3-CC-LR-CMIP7-Spinup/outdata/lpj_guess") # , from=2060)
-        # C-driven leg 2: 2230-2689 (ch4 coupling since 2541)
-        #list(experiment="AWI-ESM3-CC-LR-CMIP7-Spinup_v351_from2230", pathin="/albedo/work/projects/p_awiesm3_cmip7/lahajd001/runtime/awiesm3-v3.5.1-cc/AWI-ESM3-CC-LR-CMIP7-Spinup_v351_from2230/outdata/lpj_guess", from=2230, to=2689)
-        # C-driven leg 4: 2690-2849
-        list(experiment="AWI-ESM3-CC-LR-CMIP7-Spinup_v352_from2690", pathin="/albedo/work/projects/p_awiesm3_cmip7/lahajd001/runtime/awiesm3-v3.5.2-cc/AWI-ESM3-CC-LR-CMIP7-Spinup_v352_from2690/outdata/lpj_guess", from=2740, to=2849)
-        # E-driven leg 1: 2850-
-        #list(experiment="AWI-ESM3-CC-LR-CMIP7-ED-Spinup_from2850", pathin="/albedo/work/projects/p_awiesm3_cmip7/lahajd001/runtime/awiesm3-v3.5.2-cc/AWI-ESM3-CC-LR-CMIP7-ED-Spinup_from2850/outdata/lpj_guess", from=2850, to=2989)
+        # C-driven leg 1: 380 years 1850-2229 (1-380)
+        list(experiment="AWI-ESM3-CC-LR-CMIP7-Spinup", pathin="/albedo/work/projects/p_awiesm3_cmip7/lahajd001/runtime/awiesm3-v3.5.0-cc/AWI-ESM3-CC-LR-CMIP7-Spinup/outdata/lpj_guess", from=1850, to=2229) # , from=2060)
+        # C-driven leg 2: 460 years 2230-2689 (381-840) (ch4 coupling since 2541)
+        ,list(experiment="AWI-ESM3-CC-LR-CMIP7-Spinup_v351_from2230", pathin="/albedo/work/projects/p_awiesm3_cmip7/lahajd001/runtime/awiesm3-v3.5.1-cc/AWI-ESM3-CC-LR-CMIP7-Spinup_v351_from2230/outdata/lpj_guess", from=2230, to=2689)
+        # C-driven leg 4: 160 years 2690-2849 (841-1000)
+        ,list(experiment="AWI-ESM3-CC-LR-CMIP7-Spinup_v352_from2690", pathin="/albedo/work/projects/p_awiesm3_cmip7/lahajd001/runtime/awiesm3-v3.5.2-cc/AWI-ESM3-CC-LR-CMIP7-Spinup_v352_from2690/outdata/lpj_guess", from=2690, to=2849)
+        # E-driven leg 1: 300 years 2850-3149 (1001-1300)
+        ,list(experiment="AWI-ESM3-CC-LR-CMIP7-ED-Spinup_from2850", pathin="/albedo/work/projects/p_awiesm3_cmip7/lahajd001/runtime/awiesm3-v3.5.2-cc/AWI-ESM3-CC-LR-CMIP7-ED-Spinup_from2850/outdata/lpj_guess", from=2850, to=3149)
+        # esm-piControl: xx years 3150- (1301-
+        ,list(experiment="AWI-ESM3-CC-LR-CMIP7-esm-piControl", pathin="/albedo/work/projects/p_awiesm3_cmip7/lahajd001/runtime/awiesm3-v3.5.2-cc/AWI-ESM3-CC-LR-CMIP7-esm-piControl/outdata/lpj_guess", from=3150, to=3399)
     )
     lpj_remap_fpattern <- "remapcon_r360x180"
     flandarea <- "/albedo/work/user/cdanek/mesh/lpj/TCO95/landarea_remapcon_r360x180_destarea.nc"
     pathout <- "/albedo/work/user/cdanek/post"
 
+} else {
+    stop("hostname \"", hostname, "\" unknown: set `cdo` and `pathout` for it")
 } # which setting
 
 #####################################################################################################

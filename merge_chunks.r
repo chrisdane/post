@@ -7,8 +7,10 @@
 # `experiment_aliases`: [optional] list of sets of experiment names to treat as the same, e.g.
 #   list(c("AWI-ESM3-CC-LR-CMIP7-Spinup", "AWI-ESM3-CC-LR-CMIP7-Spinup_v351_from2230")); fout uses the 1st name
 # `expout`: [optional; required for > 1 set] experiment name in fout instead
+# `fpattern`: [optional] a (perl) regex -- only files whose basename matches it are considered at all, e.g.
+#   "^DetC_" to merge just that 1 variable's chunks out of a directory that holds many
 #
-# usage: `Rscript merge_chunks.r dir=<dir1>[,<dir2>,...] [exp=<exp1>,<exp2>[,...]] [expout=<name>] [ignore_modes=<mode1>,...] [force=F] [dry=F] [clean=F] [cdo=/path/to/cdo]`
+# usage: `Rscript merge_chunks.r dir=<dir1>[,<dir2>,...] [exp=<exp1>,<exp2>[,...]] [expout=<name>] [fpattern=<regex>] [ignore_modes=<mode1>,...] [force=F] [dry=F] [clean=F] [cdo=/path/to/cdo]`
 #   each `exp=` is 1 `experiment_aliases` set; variables set before sourcing win over arguments, e.g.
 #   `Rscript -e 'ignore_modes <- c("select"); source("merge_chunks.r")' dir=/path/to/dir`
 
@@ -84,6 +86,21 @@ if (length(cli_args) > 0) {
 }
 cli_get <- function(key) cli[[key, exact=T]] # exact: `cli$exp` would partially match "expout"
 cli_csv <- function(key) if (!is.null(cli_get(key))) unlist(strsplit(cli_get(key), ",", fixed=T)) else NULL
+
+# minimal shell-style brace expansion, e.g. "/a/{fldint,volint}/b" -> c("/a/fldint/b", "/a/volint/b") --
+# only for `dir=` (an unquoted `{...}` on the actual shell command line is already brace-expanded by the
+# shell itself, into several separate "dir=..." arguments, before this script ever sees them -- this is for
+# when that's not the case, e.g. `dir=` quoted, or `dirs`/`cli_args` set programmatically before sourcing).
+# 1 level only (no nested "{"); several groups in 1 string (e.g. "/a/{1,2}/{x,y}") expand via recursion
+brace_expand <- function(x) {
+    m <- regexpr("\\{[^{}]*\\}", x)
+    if (m == -1) return(x)
+    pre <- substr(x, 1, m - 1)
+    grp <- substr(x, m, m + attr(m, "match.length") - 1)
+    post <- substr(x, m + attr(m, "match.length"), nchar(x))
+    alts <- strsplit(substr(grp, 2, nchar(grp) - 1), ",", fixed=T)[[1]]
+    unlist(lapply(alts, function(a) brace_expand(paste0(pre, a, post))))
+} # brace_expand
 cli_logical <- function(key) {
     v <- cli_get(key)
     if (is.null(v)) return(NULL)
@@ -99,6 +116,7 @@ if (!user_set("force")) force <- if (!is.null(cli_logical("force"))) cli_logical
 if (!user_set("clean")) clean <- if (!is.null(cli_logical("clean"))) cli_logical("clean") else F # if T: remove the chunk files after a successful merge
 if (!user_set("cdo")) cdo <- if (!is.null(cli_get("cdo"))) cli_get("cdo")[length(cli_get("cdo"))] else suppressWarnings(system("which cdo", intern=T, ignore.stderr=T))
 if (!user_set("ignore_modes")) ignore_modes <- if (!is.null(cli_csv("ignore_modes"))) cli_csv("ignore_modes") else character(0) # skip files with these modes, e.g. c("select")
+if (!user_set("fpattern")) fpattern <- if (!is.null(cli_get("fpattern"))) cli_get("fpattern")[length(cli_get("fpattern"))] else "" # see header
 if (!user_set("experiment_aliases")) { # see header
     experiment_aliases <- if (!is.null(cli_get("exp"))) lapply(cli_get("exp"), function(x) strsplit(x, ",", fixed=T)[[1]]) else list()
 }
@@ -116,12 +134,25 @@ if (length(expout) > 0) {
              " set(s) -- give either 1 `expout` value (applied to every set) or exactly 1 per set")
     }
 }
-if (!user_set("dirs")) dirs <- if (!is.null(cli_get("dir"))) unlist(strsplit(cli_get("dir"), ",", fixed=T)) else character(0)
+if (!user_set("dirs")) {
+    # brace-expand each raw "dir=" value 1st (so a "," inside "{...}" is an expansion, not yet a dir
+    # separator), then split what's left on "," for the actual (possibly still several) dirs it names
+    dirs <- if (!is.null(cli_get("dir"))) unlist(lapply(cli_get("dir"), function(d0) unlist(lapply(brace_expand(d0), function(d) strsplit(d, ",", fixed=T)[[1]])))) else character(0)
+}
 if (length(dirs) == 0) {
-    stop("no directories given -- usage: `Rscript merge_chunks.r dir=<dir1>[,<dir2>,...] [exp=<exp1>,<exp2>[,...]] [expout=<name>] ",
-         "[ignore_modes=<mode1>,...] [force=F] [dry=F] [clean=F] [cdo=/path/to/cdo]`; e.g. to also merge across ",
-         "differently-named `experiment`s (e.g. after a model version bump mid-run): ",
-         "`Rscript merge_chunks.r dir=<dir> exp=exp1,exp1_continued`")
+    message("usage: `Rscript merge_chunks.r dir=<dir1>[,<dir2>,...] [exp=<exp1>,<exp2>[,...]] [expout=<name>] ",
+            "[fpattern=<regex>] [ignore_modes=<mode1>,...] [force=F] [dry=F] [clean=F] [cdo=/path/to/cdo]`\n\n",
+            "e.g.:\n",
+            "Rscript merge_chunks.r dir=/albedo/work/user/cdanek/post/AWI-ESM-3-REcoM/{volmean,volint} exp=AWI-ESM3-CC-LR-CMIP7-Spinup,AWI-ESM3-CC-LR-CMIP7-Spinup_v351_from2230,AWI-ESM3-CC-LR-CMIP7-Spinup_v352_from2690 expout=AE3CC_CD_pi fpattern=_year_.*_oifs_ dry=T\n",
+            "Rscript merge_chunks.r dir=/albedo/work/user/cdanek/post/AWI-ESM-3-REcoM/fldint exp=AWI-ESM3-CC-LR-CMIP7-Spinup,AWI-ESM3-CC-LR-CMIP7-Spinup_v351_from2230,AWI-ESM3-CC-LR-CMIP7-Spinup_v352_from2690 expout=AE3CC_CD_pi fpattern=_year_.*_lpj_guess_ dry=T\n",
+            "Rscript merge_chunks.r dir=/albedo/work/user/cdanek/post/AWI-ESM-3-REcoM/fldmean exp=AWI-ESM3-CC-LR-CMIP7-Spinup,AWI-ESM3-CC-LR-CMIP7-Spinup_v351_from2230,AWI-ESM3-CC-LR-CMIP7-Spinup_v352_from2690 expout=AE3CC_CD_pi fpattern=_year_.*_fesom_ dry=T\n",
+            "Rscript merge_chunks.r dir=/albedo/work/user/cdanek/post/AWI-ESM-3-REcoM/{fldmean,fldint,volint} exp=AWI-ESM3-CC-LR-CMIP7-Spinup,AWI-ESM3-CC-LR-CMIP7-Spinup_v351_from2230,AWI-ESM3-CC-LR-CMIP7-Spinup_v352_from2690 expout=AE3CC_CD_pi fpattern=_year_.*_recom_ dry=T\n",
+            "Rscript merge_chunks.r dir=/albedo/work/user/cdanek/post/AWI-ESM-3-REcoM/{volmean,volint} exp=AWI-ESM3-CC-LR-CMIP7-ED-Spinup_from2850,AWI-ESM3-CC-LR-CMIP7-esm-piControl fpattern=_year_.*_oifs_ expout=AE3CC_ED_pi dry=T\n",
+            "Rscript merge_chunks.r dir=/albedo/work/user/cdanek/post/AWI-ESM-3-REcoM/fldint exp=AWI-ESM3-CC-LR-CMIP7-ED-Spinup_from2850,AWI-ESM3-CC-LR-CMIP7-esm-piControl fpattern=_year_.*_lpj_guess_ expout=AE3CC_ED_pi dry=T\n",
+            "Rscript merge_chunks.r dir=/albedo/work/user/cdanek/post/AWI-ESM-3-REcoM/fldmean exp=AWI-ESM3-CC-LR-CMIP7-ED-Spinup_from2850,AWI-ESM3-CC-LR-CMIP7-esm-piControl fpattern=_year_.*_fesom_ expout=AE3CC_ED_pi dry=T\n",
+            "Rscript merge_chunks.r dir=/albedo/work/user/cdanek/post/AWI-ESM-3-REcoM/{fldmean,fldint,volint} exp=AWI-ESM3-CC-LR-CMIP7-ED-Spinup_from2850,AWI-ESM3-CC-LR-CMIP7-esm-piControl fpattern=_year_.*_recom_ expout=AE3CC_ED_pi dry=T\n"
+           )
+    stop("error")
 }
 missing_dirs <- dirs[!dir.exists(dirs)]
 if (length(missing_dirs) > 0) stop("director", if (length(missing_dirs) == 1) "y" else "ies", " not found: ", paste(missing_dirs, collapse=", "))
@@ -136,10 +167,19 @@ run_cmd <- function(cmd) {
     }
 }
 
-message("search ", length(dirs), " director", if (length(dirs) == 1) "y" else "ies", " recursively for \"*_<from>-<to>.nc\" files ...")
+message("search ", length(dirs), " director", if (length(dirs) == 1) "y" else "ies", " recursively for \"*_<from>-<to>.nc\" files",
+        if (nzchar(fpattern)) paste0(" matching `fpattern` = \"", fpattern, "\"") else "", " ...")
 files <- unlist(lapply(dirs, function(d) list.files(d, recursive=T, full.names=T, pattern="_[0-9]+-[0-9]+\\.nc$")))
 files <- normalizePath(files, mustWork=F)
-message("--> found ", length(files), " file(s)")
+n_rejected <- 0L
+if (nzchar(fpattern)) {
+    keep <- grepl(fpattern, basename(files), perl=T)
+    # only ever list files that fulfill `fpattern` (when given) -- no listing of the (possibly huge) rejected
+    # majority here; its count is still folded into the "found N file(s)" message right below
+    n_rejected <- sum(!keep)
+    files <- files[keep]
+}
+message("--> found ", length(files), " file(s)", if (n_rejected > 0) paste0(" (", n_rejected, " more found but not matching `fpattern` -- not listed)"))
 if (length(files) == 0) quit(save="no", status=0)
 
 re <- "^(.*)_([0-9]+)-([0-9]+)\\.nc$"
@@ -194,6 +234,20 @@ if (length(files) == 0) quit(save="no", status=0)
 
 groups <- split(seq_along(files), paste(dirs_of, group_key, sep="/"))
 message("\n--> ", length(groups), " group(s) (same name except \"<from>-<to>\"", if (length(experiment_aliases) > 0) " and configured `experiment_aliases`" else "", ")")
+
+# a group of 1 has no 2nd chunk to merge with -- list only the actual merge-able (>=2-chunk) groups' own
+# files here, same style as the `fpattern`/`ignore_modes`/`expout` listings above; the loop below still
+# lists these same files again, 1 group (with its from/to/skip reasoning) at a time
+mergeable_idx <- unlist(groups[lengths(groups) >= 2], use.names=F)
+singleton_idx <- unlist(groups[lengths(groups) < 2], use.names=F)
+if (length(mergeable_idx) > 0) {
+    message("--> ", length(mergeable_idx), " file(s) across ", sum(lengths(groups) >= 2), " merge-able group(s) (>=2 chunks):\n",
+            paste(files[mergeable_idx], collapse="\n"))
+}
+if (length(singleton_idx) > 0) {
+    message("--> ", length(singleton_idx), " file(s) have no 2nd chunk to merge with (singleton group) --> not merge-able:\n",
+            paste(files[singleton_idx], collapse="\n"))
+}
 
 nmerged <- 0L
 for (groupi in seq_along(groups)) {

@@ -14,6 +14,7 @@ if (grepl("levante|^l[0-9]{5}", hostname)) { # levante; compute nodes: l12345
     pathpost <- c("/work/ab1095/a270073/post", "/work/ba1103/a270073/post") # search order; derived files go to the 1st
     pathplot <- "/work/ab1095/a270073/plots"
 } else if (grepl("albedo|^prod-[0-9]+$", hostname)) { # albedo; login nodes: albedo1/2; compute nodes: prod-123
+    cdo <- "/albedo/home/cdanek/sw/cdo/cdo-2.6.6_1/install/bin/cdo"
     pathpost <- "/albedo/work/user/cdanek/post"
     pathplot <- "/albedo/work/user/cdanek/plots"
 } else {

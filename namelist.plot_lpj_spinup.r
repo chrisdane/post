@@ -9,6 +9,7 @@ if (grepl("levante|^l[0-9]{5}", hostname)) { # levante; compute nodes: l12345
     pathpost <- c("/work/ab1095/a270073/post", "/work/ba1103/a270073/post") # search order; derived files go to the 1st
     pathplot <- "/work/ab1095/a270073/plots"
 } else if (grepl("albedo|^prod-[0-9]+$", hostname)) { # albedo; login nodes: albedo1/2; compute nodes: prod-123
+    cdo <- "/albedo/home/cdanek/sw/cdo/cdo-2.6.6_1/install/bin/cdo"
     pathpost <- "/albedo/work/user/cdanek/post"
     pathplot <- "/albedo/work/user/cdanek/plots"
 } else {
@@ -22,8 +23,10 @@ experiments <- list(
     #list(experiment="pi_noxios", from=1850, to=1858, col="black")
     #list(experiment="AWI-ESM3-CC-LR-CMIP7-Spinup", from=1850, to=2229, col="gray")
     #,list(experiment="AWI-ESM3-CC-LR-CMIP7-Spinup_v351_from2230", from=2230, to=2389, col="black") # from: 2230
-    list(experiment="AE3CC_pi", from=1850, to=2849, col="black") # complete: 1850-2849
-    #list(experiment="AWI-ESM3-CC-LR-CMIP7-ED-Spinup_from2850", from=2850, to=2989, col="black")
+    #list(experiment="AE3CC_CD_pi", from=1850, to=2849, col="black") # complete: 1850-2849
+    #list(experiment="AWI-ESM3-CC-LR-CMIP7-ED-Spinup_from2850", from=2850, to=3149, col="black")
+    #list(experiment="AWI-ESM3-CC-LR-CMIP7-esm-piControl", from=3150, to=3399, col="black")
+    list(experiment="AE3CC_ED_pi", from=2850, to=3399, col="black") # complete: 2850-
 )
 
 # output variable of namelist.post_lpj_spinup.r and its <dtin> in the post.r file name
@@ -51,7 +54,7 @@ if (T) {
 # post file `f`: 1st existing in `pathpost`, else in the 1st `pathpost`
 ppost <- function(f) unname(sapply(f, function(x) { hits <- file.path(pathpost, x); hits <- hits[file.exists(hits)]; if (length(hits) > 0) hits[1] else file.path(pathpost[1], x) }))
 setup <- "AWI-ESM-3-REcoM"
-fin <- function(v, dt, exp) paste0(setup, "/fldint/", v, "/", v, "_", dt, "_fldint_", setup, "_lpj_guess_", exp$experiment, "_r1i1p1f1_r360x180_", exp$from, "-", exp$to, ".nc")
+fin <- function(v, dt, exp) paste0(setup, "/fldint/", v, "/", v, "_", dt, "_fldint_global_", setup, "_lpj_guess_", exp$experiment, "_r1i1p1f1_r360x180_", exp$from, "-", exp$to, ".nc") # "_global_": post.r's own `area` default
 exps_str <- paste(sapply(experiments, "[[", "experiment"), collapse="_vs_")
 
 plots <- list()

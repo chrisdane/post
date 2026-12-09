@@ -10,6 +10,7 @@ if (grepl("levante|^l[0-9]{5}", hostname)) { # levante; compute nodes: l12345
     pathpost <- c("/work/ab1095/a270073/post", "/work/ba1103/a270073/post") # search order; derived files go to the 1st
     pathplot <- "/work/ab1095/a270073/plots"
 } else if (grepl("albedo|^prod-[0-9]+$", hostname)) { # albedo; login nodes: albedo1/2; compute nodes: prod-123
+    cdo <- "/albedo/home/cdanek/sw/cdo/cdo-2.6.6_1/install/bin/cdo"
     pathpost <- "/albedo/work/user/cdanek/post"
     pathplot <- "/albedo/work/user/cdanek/plots"
 } else {
@@ -20,10 +21,12 @@ if (grepl("levante|^l[0-9]{5}", hostname)) { # levante; compute nodes: l12345
 
 experiments <- list(
     #list(experiment="pi_noxios", from=1850, to=1858)
-    #list(experiment="AWI-ESM3-CC-LR-CMIP7-Spinup", from=1850, to=2059, plot_to=1880)
-    #list(experiment="AWI-ESM3-CC-LR-CMIP7-Spinup_v351_from2230", from=2230, to=2389) # from: 2230
-    list(experiment="AE3CC_pi", from=1850, to=2849) # complete: 1850-2849
-    #list(experiment="AWI-ESM3-CC-LR-CMIP7-ED-Spinup_from2850", from=2850, to=2989)
+    #list(experiment="AWI-ESM3-CC-LR-CMIP7-Spinup", from=1850, to=2229)
+    #,list(experiment="AWI-ESM3-CC-LR-CMIP7-Spinup_v351_from2230", from=2230, to=2389) # from: 2230
+    list(experiment="AE3CC_CD_pi", from=1850, to=2849) # complete: 1850-2849
+    #,list(experiment="AWI-ESM3-CC-LR-CMIP7-ED-Spinup_from2850", from=2850, to=3149) # E-driven leg 1: 2850-3149 (1001-1300)
+    #,list(experiment="AWI-ESM3-CC-LR-CMIP7-esm-piControl", from=3150, to=3399) # esm-piControl: 3150-3399, ongoing (1301-)
+    #list(experiment="AE3CC_ED_pi", from=2850, to=3399) # complete: 2850-3399
 )
 
 #####################################################################################################
@@ -31,9 +34,12 @@ experiments <- list(
 # post file `f`: 1st existing in `pathpost`, else in the 1st `pathpost`
 ppost <- function(f) unname(sapply(f, function(x) { hits <- file.path(pathpost, x); hits <- hits[file.exists(hits)]; if (length(hits) > 0) hits[1] else file.path(pathpost[1], x) }))
 setup <- "AWI-ESM-3-REcoM"
-fin_lpj <- function(v, exp) paste0(setup, "/fldint/", v, "/", v, "_year_fldint_", setup, "_lpj_guess_", exp$experiment, "_r1i1p1f1_r360x180_", exp$from, "-", exp$to, ".nc")
-fin_recom <- function(v, exp) paste0(setup, "/fldint/", v, "/", v, "_year_fldint_", setup, "_recom_", exp$experiment, "_r1i1p1f1_gn_", exp$from, "-", exp$to, ".nc")
-fin_both <- function(v, exp) paste0(setup, "/fldint/", v, "/", v, "_year_fldint_", setup, "_lpj_guess_recom_", exp$experiment, "_", exp$from, "-", exp$to, ".nc")
+fin_lpj <- function(v, exp) paste0(setup, "/fldint/", v, "/", v, "_year_fldint_global_", setup, "_lpj_guess_", exp$experiment, "_r1i1p1f1_r360x180_", exp$from, "-", exp$to, ".nc") # "_global_": post.r's own `area` default
+# mirrors `mode_name_of` in namelist.plot_fesom_recom_spinup.r, for only the 2 recom variables read here --
+# dcOceanDt is tagged "volint" there (cOcean's dominant, all-pelagic-pool component), not "fldint"
+mode_name_of_recom <- c(CO2f="fldint", dcOceanDt="volint")
+fin_recom <- function(v, exp, mode_name=if (v %in% names(mode_name_of_recom)) mode_name_of_recom[[v]] else "fldint") paste0(setup, "/", mode_name, "/", v, "/", v, "_year_", mode_name, "_global_", setup, "_recom_", exp$experiment, "_r1i1p1f1_gn_", exp$from, "-", exp$to, ".nc") # "_global_": post.r's own `area` default
+fin_both <- function(v, exp) paste0(setup, "/fldint/", v, "/", v, "_year_fldint_global_", setup, "_lpj_guess_recom_", exp$experiment, "_", exp$from, "-", exp$to, ".nc") # "_global_": for consistency with the other `fin_*` naming (this script's own derived files; nothing has been written under the old name yet)
 
 comp_cols <- c("black", "#E69F00", "#56B4E9", "#009E73", "#F0E442", "#0072B2", "#D55E00", "#CC79A7", "grey50", "red")
 plots <- list()

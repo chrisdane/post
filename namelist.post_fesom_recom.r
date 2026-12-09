@@ -15,6 +15,9 @@ jobs <- list()
 # 1 job per entry of `settings`, merged into `common`; NULL removes a field
 expand_jobs <- function(common, settings) lapply(settings, function(d) utils::modifyList(common, d))
 
+hostname <- Sys.info()["nodename"]
+if (!grepl("levante|^l[0-9]{5}", hostname)) stop("hostname \"", hostname, "\" unknown: every `pathin`/`pathout` below is levante-specific (DKRZ `/work`, `/pool/data/AWICM`); AWI-ESM-1-REcoM never ran on albedo")
+
 #####################################################################################################
 
 if (F) { # awiesm3 raw fesom/recom

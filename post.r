@@ -22,12 +22,17 @@
 #   mode       "select" or a cdo statistic, e.g. "fldmean"
 #   mode_name  [o] name of `mode` in fout/pathout, e.g. "fldmean" for mode = "fldsum" with weights; default: mode
 #   area       [o] area the data are restricted to (e.g. by `cdo_pre` = "-sellonlatbox,-180,180,0,90"), e.g. "NH";
-#              in fout only, after the optional depth: <mode_name>[_<depth>]_<area>; pathout stays <mode_name>/;
+#              in fout only, after the optional depth: <mode_name>[_<level_fout>]_<area>; pathout stays <mode_name>/;
 #              default: none (global)
 #   mode_args  [o] e.g. mode = "zonmean", mode_args = "zonal_1" --> "-zonmean,zonal_1"
 #   dtin       [o] <dtin> in fout; default: inferred from the input; set if cdo_pre changes the frequency
 #   level      [o] level(s) to select, by VALUE, e.g. "0,10,50" -- give this or `levidx`, not both
 #   levidx     [o] level(s) to select, by INDEX (1-based), e.g. "1,3,5" -- give this or `level`, not both
+#   level_fout [o] a free-text depth tag for fout (e.g. "100m") that does NOT also add a cdo `-select,
+#              level=` clause -- for a job whose depth selection already happens via `cdo_pre` (e.g.
+#              "-intlevel,100", a vertical interpolation, not an exact-level `select`), where `level`/
+#              `levidx` would wrongly add a 2nd, redundant (and likely non-matching) selection on top of
+#              that. Mutually exclusive with `level`/`levidx` (give only 1 of the 3)
 #   code       [o] cdo code table (`cdo -t`), or a pattern like fpattern
 #   cdo_pre    [o] cdo operators before `mode`, e.g. "-remapycon,r180x90 -setgrid,mesh.nc"
 #   cdo_post   [o] cdo operators after `mode`, e.g. "-setunit,ppm -mulc,2"; run per chunk if the files are split
@@ -40,7 +45,7 @@
 #   variant    [o] default: "r1i1p1f1"
 #   grid       [o] default: "gn"
 #   pathout    [o] default: pathin; "/<setup>/<mode_name>/<varnameout>" is appended (without <area>)
-#   fout       [o] default: <varnameout>_<dtin>_<mode_name>[_<depth>][_<area>]_<setup>[_<model>]_<experiment>_<variant>_<grid>_<from>-<to>.nc
+#   fout       [o] default: <varnameout>_<dtin>_<mode_name>[_<level_fout>][_<area>]_<setup>[_<model>]_<experiment>_<variant>_<grid>_<from>-<to>.nc
 #   do         [o] F: skip the job; default: T
 # if `save_fout_an`, the annual mean of a sub-annual time series fout is also saved (<dtin> = "year")
 # `mc_cores` > 1 runs the jobs in parallel (parallel::mclapply); each job's console output (incl. every
@@ -75,7 +80,7 @@ if (!user_set("jobs")) stop("must provide a `jobs` list before sourcing post.r; 
 
 # every job a named list of known fields
 known_fields <- c("pathin", "fpattern", "from", "to", "varnamein", "varnameout",
-                  "mode", "mode_name", "mode_args", "area", "dtin", "level", "levidx", "code", "cdo_pre", "cdo_post", "env",
+                  "mode", "mode_name", "mode_args", "area", "level_fout", "dtin", "level", "levidx", "code", "cdo_pre", "cdo_post", "env",
                   "setup", "model", "experiment", "variant", "grid", "pathout", "fout", "do")
 if (!is.list(jobs) || length(jobs) == 0) stop("`jobs` must be a non-empty list of jobs")
 for (jobi in seq_along(jobs)) {
@@ -103,6 +108,13 @@ message("cdo = ", cdo, " (version ", cdo_version, ", ", if (!cdo_can_chain) "can
 message("run `getconf ARG_MAX` ...")
 cdo_nchar_max_arglist <- trunc(0.9*min(as.integer(system("getconf ARG_MAX", intern=T)), 131072)) # 10% safety margin
 
+# cdo (at least up to 2.6.6) corrupts a size_t and aborts with a bogus "Error (resizeBuf):
+# Allocation of 184467440737095... bytes failed" (a negative byte count cast to unsigned)
+# once enough data is concatenated through 1 call -- reproduced with a plain `cdo copy` across
+# >190 of one setup's monthly 19-level/76800-point files, with no selection/statistic operators
+# involved at all. Independent of `cdo_nchar_max_arglist`, caps the number of files per chunk.
+if (!user_set("cdo_nfiles_max_per_chunk")) cdo_nfiles_max_per_chunk <- 100
+
 ##################################################################################
 
 # run 1 cdo command, respecting `dry`; stop on nonzero exit
@@ -125,7 +137,12 @@ run_cmd <- function(cmd, files=NULL) {
         out <- suppressWarnings(system(paste0(cmd, " 2>&1"), intern=T))
         status <- attr(out, "status"); if (is.null(status)) status <- 0L
         if (length(out) > 0) message(paste(out, collapse="\n"))
-        if (status != 0) stop("command failed with exit status ", status)
+        # include a tail of `out` here too, not just via the `message()` above -- that text stays in the
+        # log at the point the command ran, but this `stop()`'s own message is what ends up as `res$error`
+        # and ultimately the final top-level `stop()`, so without it the fatal line says only "exit status
+        # 1" with no clue what actually failed
+        if (status != 0) stop("command failed with exit status ", status,
+                               if (length(out) > 0) paste0(": ", paste(utils::tail(out, 5), collapse=" | ")))
     }
 }
 
@@ -191,8 +208,8 @@ get_dt_from_file <- function(files, from, to, jobi=NULL) {
     }
 } # get_dt_from_file
 
-# TRUE if `f` is a time series (1 grid point and 1 level for every variable)
-# with more time steps than years, i.e. finer than annual
+# TRUE if `f` is a time series (1 grid point for every variable, at 1 or more levels -- e.g. a
+# fldmean depth profile) with more time steps than years, i.e. finer than annual
 is_subannual_timeseries <- function(f) {
     cdo_int <- function(op) {
         cmd <- paste0(cdo, " --pedantic -s ", op, " ", f)
@@ -203,14 +220,16 @@ is_subannual_timeseries <- function(f) {
     }
     not_subannual <- function() { message("--> not a sub-annual time series"); FALSE }
     # cheapest/most discriminating check first, each short-circuiting the rest: most fout's aren't even
-    # a time series at all (ntime <= 1), and most that are aren't a single point/level (ngridpoints/
-    # nlevel != 1) -- only a genuine scalar time series candidate needs the full showyear comparison
+    # a time series at all (ntime <= 1), and most that are aren't even a single point (ngridpoints != 1)
+    # -- only a genuine time series candidate (1 gridpoint, any number of levels, e.g. ngridpoints=1 &
+    # ndepths=1 for a scalar fldint/fldmean, or ngridpoints=1 & ndepths>1 for a fldmean depth profile)
+    # needs the full showyear comparison
     ntime <- cdo_int("ntime")
     if (length(ntime) != 1 || is.na(ntime) || ntime <= 1) return(not_subannual())
     ngp <- cdo_int("ngridpoints")
     if (length(ngp) == 0 || anyNA(ngp) || any(ngp != 1)) return(not_subannual())
     nlev <- cdo_int("nlevel")
-    if (length(nlev) == 0 || anyNA(nlev) || any(nlev != 1)) return(not_subannual())
+    if (length(nlev) == 0 || anyNA(nlev)) return(not_subannual())
     cmd <- paste0(cdo, " --pedantic -s showyear ", f)
     message("run `", cmd, "` ...")
     years <- suppressWarnings(system(cmd, intern=T))
@@ -673,16 +692,17 @@ cdo_select_calc <- function(files, varnamein, varnameout, mode, mode_args, level
     nchar_per_file <- nchar(files) + 1L # +1 for the separating space
     nchar_total <- nchar_fixed + sum(nchar_per_file)
 
-    if (nchar_total <= cdo_nchar_max_arglist) { # fits in 1 command -- the common case
+    if (nchar_total <= cdo_nchar_max_arglist && length(files) <= cdo_nfiles_max_per_chunk) { # fits in 1 command -- the common case
         cdo_select_calc_1cmd(files, varnamein, varnameout, mode, mode_args, level, levidx, from, to, needs_year_filter, codes, cdo_pre, cdo_post, fout)
         return(invisible())
     }
 
-    nfiles_per_chunk <- max(1, floor((cdo_nchar_max_arglist - nchar_fixed) / max(nchar_per_file)))
+    nfiles_per_chunk_chars <- max(1, floor((cdo_nchar_max_arglist - nchar_fixed) / max(nchar_per_file)))
+    nfiles_per_chunk <- min(nfiles_per_chunk_chars, cdo_nfiles_max_per_chunk)
     chunk_starts <- seq(1, length(files), by=nfiles_per_chunk)
     nchunks <- length(chunk_starts)
-    message("\ninput file list is ", nchar_total, " characters, above the ", cdo_nchar_max_arglist,
-            " character limit --> split into ", nchunks, " chunks of up to ", nfiles_per_chunk, " files each")
+    message("\ninput file list is ", nchar_total, " characters (limit ", cdo_nchar_max_arglist, ") across ", length(files),
+            " files (limit ", cdo_nfiles_max_per_chunk, " per chunk) --> split into ", nchunks, " chunks of up to ", nfiles_per_chunk, " files each")
 
     fout_chunks <- paste0(tools::file_path_sans_ext(fout), "_chunk_", seq_len(nchunks), "_of_", nchunks, ".nc")
     for (chunki in seq_len(nchunks)) {
@@ -707,7 +727,7 @@ run_job <- function(jobi) {
     job <- jobs[[jobi]]
     message("\n************************************************************")
     message("job ", jobi, "/", length(jobs), ": ", if (is.null(job_get(job, "varnamein"))) "<varnamein not given>" else job_get(job, "varnamein"),
-            " (mode = \"", job_get(job, "mode"), "\") from \"", job_get(job, "pathin"), "\" ...")
+            " (setup = \"", job_get(job, "setup"), "\", mode = \"", job_get(job, "mode"), "\") from \"", job_get(job, "pathin"), "\" ...")
     if (!job_get(job, "do", T)) {
         message("--> `do` = F --> skip")
         return(list(jobi=jobi, status="not_done"))
@@ -735,12 +755,22 @@ run_job <- function(jobi) {
     mode <- job_get(job, "mode")
     mode_args <- job_get(job, "mode_args", "")
     mode_name <- job_get(job, "mode_name", mode)
-    area <- job_get(job, "area", "")
-    if (!is.character(area) || length(area) != 1 || grepl("[/_[:space:]]", area)) stop("job ", jobi, ": `area` must be one string without \"/\", \"_\" or spaces, e.g. \"NH\"")
+    area <- job_get(job, "area", "global") # default "global": every fout always carries an explicit area tag now, never an implicit/ambiguous omission
+    if (!is.character(area) || length(area) != 1 || !nzchar(area) || grepl("[/_[:space:]]", area)) stop("job ", jobi, ": `area` must be one non-empty string without \"/\", \"_\" or spaces, e.g. \"NH\" or \"global\"")
     # area: not in pathout, i.e. area files go into the same <mode_name>/ dir as global ones; in fout after the depth:
-    # <mode_name>[_<depth>]_<area>, so that e.g. depth "30" of area "NH" cannot be confused with an (old) area "NH_30"
+    # <mode_name>[_<level_fout>]_<area>, so that e.g. depth "30" of area "NH" cannot be confused with an (old) area "NH_30"
     level <- job_get(job, "level", "")
     levidx <- job_get(job, "levidx", "")
+    # `level_fout` [o]: a free-text depth tag for `fout` (e.g. "100m") that does *not* also add a cdo
+    # `-select,...,level=` clause -- for a job whose depth selection already happens via `cdo_pre` (e.g.
+    # `-intlevel,100`, a vertical interpolation, not an exact-level `select`), where `level`/`levidx` would
+    # wrongly add a 2nd, redundant (and likely non-matching, since the interpolated depth need not be an
+    # exact input level) selection on top of that. Mutually exclusive with `level`/`levidx`, which already
+    # have their own, cdo-select-driven way of setting this same `fout` tag (`level_fout_tag()`/`idx...`
+    # below) -- giving more than one of the 3 would be ambiguous about which wins
+    level_fout <- job_get(job, "level_fout", "")
+    if (!is.character(level_fout) || length(level_fout) != 1 || grepl("[/_[:space:]]", level_fout)) stop("job ", jobi, ": `level_fout` must be one string without \"/\", \"_\" or spaces, e.g. \"100m\"")
+    if (nzchar(level_fout) && (nzchar(level) || nzchar(levidx))) stop("job ", jobi, ": `level_fout` and `level`/`levidx` are both set -- give only one (they'd otherwise set the same `fout` tag 2 different ways)")
     codes <- job_get(job, "code", "") # resolved below
     cdo_pre <- job_get(job, "cdo_pre", "")
     cdo_post <- job_get(job, "cdo_post", "")
@@ -789,7 +819,7 @@ run_job <- function(jobi) {
     fout_given <- job_get(job, "fout")
     if (is.null(fout_given)) {
         dtin <- job_get(job, "dtin", get_dt_from_file(files, from, to, jobi))
-        depth <- if (nzchar(level)) level_fout_tag(level) else if (nzchar(levidx)) paste0("idx", gsub(",", "-", levidx, fixed=T)) else ""
+        depth <- if (nzchar(level_fout)) level_fout else if (nzchar(level)) level_fout_tag(level) else if (nzchar(levidx)) paste0("idx", gsub(",", "-", levidx, fixed=T)) else ""
         segs <- c(varnameout, dtin, mode_name, depth, area, job_get(job, "setup"), job_get(job, "model", ""), job_get(job, "experiment", ""), variant, grid)
         # `from`/`to` are NULL for a year-less `fpattern` (no "<year>"/"<from>"/"<to>" placeholder) -- just
         # omit the "_<from>-<to>" segment then, rather than requiring `fout` to be set explicitly
@@ -825,7 +855,13 @@ run_job <- function(jobi) {
         }
         if (dry) {
             message("--> `dry` = T: `fout` not created, so not checked for `fout_an` = \"", fout_an, "\"")
-        } else if (fout_an != fout && is_subannual_timeseries(fout)) {
+        } else if (fout_an != fout && is_subannual_timeseries(fout) && !grepl("ymonmean|yseasmean", mode_name)) {
+            # a "ymonmean"/"yseasmean" `mode_name` (e.g. "ymonmean_fldmean") is already a monthly/seasonal
+            # *climatology*, not a real evolving time series -- `is_subannual_timeseries()` still sees its
+            # 12/4 roughly-evenly-spaced steps as "sub-annual" and would otherwise save a further annual
+            # mean of that climatology right next to it (same `dtin` = "year" naming as a genuine annual
+            # mean, e.g. of a "timmean_fldmean" job, but collapsing exactly the within-year cycle the
+            # ymonmean/yseasmean job exists to show)
             if (file.exists(fout_an) && !force) {
                 message("--> `fout_an` = \"", fout_an, "\" already exists and `force` = F --> skip")
             } else {
@@ -908,9 +944,10 @@ results <- if (mc_cores > 1) {
 } else {
     lapply(seq_along(jobs), run_job_live) # `res$out` is already empty here -- printed live as it happened
 }
-for (res in results) cat(paste(res$out, collapse="\n"), "\n", sep="") # no-op for mc_cores > 1 (already streamed
-                                                                       # above, `res$out` cleared after); for
-                                                                       # mc_cores = 1 it was already empty too
+for (res in results) if (length(res$out) > 0) cat(paste(res$out, collapse="\n"), "\n", sep="") # no-op for
+                      # mc_cores > 1 (already streamed above, `res$out` cleared after); for mc_cores = 1 it
+                      # was already empty too -- the `length()` guard avoids `cat()` still emitting a blank
+                      # line for an empty `res$out` (`paste(character(0), collapse="\n")` is "", not absent)
 errored <- Filter(function(r) identical(r$status, "error"), results)
 if (length(errored) > 0) stop("job ", errored[[1]]$jobi, " failed: ", errored[[1]]$error)
 not_done <- sapply(Filter(function(r) identical(r$status, "not_done"), results), "[[", "jobi")

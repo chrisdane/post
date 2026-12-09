@@ -66,6 +66,18 @@ user_set <- function(varname) exists(varname, where=globalenv(), inherits=F)
 job_get <- function(job, field, default=NULL) if (field %in% names(job) && !is.null(job[[field]])) job[[field]] else default
 if (!user_set("dry")) dry <- F # if T: do not plot
 if (!user_set("force")) force <- F # if T: redo even if fout already exists
+if (!user_set("force_remap")) force_remap <- force # if T: also redo remap_onto()'s own expensive full-depth
+                                                     # "-remapycon" cache even when it already exists. Defaults
+                                                     # to `force` for backwards compatibility, but a caller that
+                                                     # sets `force <- T` only to make sure *plots* get redrawn
+                                                     # should set `force_remap <- F` explicitly: that full remap
+                                                     # is depth-independent (see remap_onto()'s own comment) and
+                                                     # is the one genuinely expensive step here (`-P <n>
+                                                     # -remapycon` over every depth) -- redoing it once per
+                                                     # `depths_wanted_m` row, for every obs product, is the
+                                                     # actual cost of a `force <- T` run, while forcing the cheap
+                                                     # per-depth `-sellevidx` slice and the `sub` anomaly back in
+                                                     # (still gated by plain `force`) is free in comparison
 if (!user_set("cdo")) {
     cdo <- suppressWarnings(system("which cdo", intern=T, ignore.stderr=T))
     if (length(cdo) != 1 || !nzchar(cdo)) stop("could not find `cdo` on PATH; set `cdo <- \"/path/to/cdo\"` in the namelist")
@@ -87,8 +99,16 @@ if (!user_set("plot_to")) plot_to <- NULL
 if (!user_set("plot_ma")) plot_ma <- F # if T: also save running-mean versions; see header
 if (!user_set("ma_nyrs")) ma_nyrs <- 21 # running-mean window in years
 if (!user_set("cdo_nthreads")) cdo_nthreads <- max(1, trunc(0.75*as.integer(system("nproc", intern=T)))) # `-P` for any cdo call below that can use several threads; shared login/compute node -- stay moderate
-if (!user_set("remap_grid")) remap_grid <- "r360x180" # 1 deg global regular grid, cdo built-in (no grid file needed); `ensure_rectilinear()`'s remap target
-if (!user_set("plot_tmp_dir")) plot_tmp_dir <- file.path(tempdir(), "plot_tmp") # intermediate files (`ensure_*()`/`slice_*_file()`/`anomaly_file()`/`remap_onto()`) that must not be mistaken for post.r/obs output on a later run
+if (!user_set("cdo_nthreads_remapcon")) cdo_nthreads_remapcon <- min(cdo_nthreads, 16) # `-P` specifically for
+    # `remapcon`/`remapycon` weight generation (remap_onto()) -- unlike cheap arithmetic
+    # cdo calls, YAC's conservative-remap weight generation keeps per-thread working state sized by the
+    # *target* grid, so memory cost scales with threads x target-grid-size, not just CPU time; a high-res
+    # target (e.g. an 8640x4320 obs grid) at `cdo_nthreads`'s nproc-fraction-based count (e.g. 192 on a
+    # 256-core node) can exhaust memory on a shared node even though the exact same command succeeds
+    # immediately at a much lower `-P` (confirmed: -P 192 died, -P 4 finished fine, same command/files) --
+    # capped to a fixed, modest value here instead, independent of the node's core count
+if (!user_set("remap_grid")) remap_grid <- "r360x180" # `remap_onto()`'s fallback remap target when a curvilinear `f` is given no explicit `target`: 1 deg global regular grid, cdo built-in (no grid file needed); a caller's own `remap_grid_want` (e.g. a dataset's own `remap_grid` field) overrides this per call
+if (!user_set("plot_tmp_dir")) plot_tmp_dir <- file.path(tempdir(), "plot_tmp") # intermediate files (`remap_onto()`/`slice_*_file()`/`anomaly_file()`) that must not be mistaken for post.r/obs output on a later run -- always under here, never next to their own source file (e.g. a post.r output tree), so a namelist pointing this at `plot_path` keeps every temporary plotting file confined to it
 if (!dir.exists(plot_tmp_dir)) dir.create(plot_tmp_dir, recursive=T)
 
 ##################################################################################
@@ -150,62 +170,8 @@ time_step_labels <- function(f, ntime) {
 # a map-plotting namelist's ocean-colour-style curvilinear (2D lon/lat) grid has no cell bounds usable by
 # base R's `image()` (used by the map engine below), which requires a plain rectilinear grid with strictly
 # increasing 1D lon/lat ("increasing 'x' and 'y' values expected" otherwise) -- any curvilinear file is
-# conservatively remapped onto a fixed global regular grid first (cached under `plot_tmp_dir`)
+# conservatively remapped onto a fixed global regular grid first, see remap_onto() below
 is_curvilinear <- function(f) any(grepl("gridtype\\s*=\\s*curvilinear", system(paste0(cdo, " --pedantic griddes ", f), intern=T)))
-ensure_rectilinear <- function(f) {
-    if (!is_curvilinear(f)) return(f)
-    fout <- file.path(plot_tmp_dir, paste0(tools::file_path_sans_ext(basename(f)), "_rect.nc"))
-    if (!file.exists(fout) || force) {
-        fout_tmp <- paste0(fout, ".tmp_", Sys.getpid())
-        cmd <- paste0(cdo, " --pedantic -O -s -P ", cdo_nthreads, " -remapycon,", remap_grid, " ", f, " ", fout_tmp)
-        message("\nensure_rectilinear(\"", basename(f), "\"): curvilinear -> rectilinear ...")
-        message("run `", cmd, "` ...")
-        if (system(cmd) != 0 || !file.exists(fout_tmp)) { unlink(fout_tmp); stop("ensure_rectilinear(\"", f, "\"): `", cmd, "` failed") }
-        file.rename(fout_tmp, fout)
-    }
-    fout
-}
-# some obs products (e.g. a plain regular grid north-to-south, `yinc < 0`) store a decreasing (not
-# curvilinear) lat axis -- base R's `image()` rejects this the same way it rejects a curvilinear grid
-# ("increasing 'x' and 'y' values expected"); fixed with an exact, lossless flip (`cdo -invertlat`/
-# `-invertlon` -- no interpolation, so cheap enough to not need caching/force-checking like a remap)
-ensure_increasing_grid <- function(f) {
-    f <- ensure_rectilinear(f) # curvilinear --> regular grid first
-    gd <- system(paste0(cdo, " --pedantic griddes ", f), intern=T)
-    axinc <- function(name) suppressWarnings(as.numeric(sub(".*=\\s*", "", grep(paste0("^\\s*", name, "\\s*="), gd, value=T)[1])))
-    ops <- c(if (!is.na(axinc("yinc")) && axinc("yinc") < 0) "-invertlat",
-             if (!is.na(axinc("xinc")) && axinc("xinc") < 0) "-invertlon")
-    if (length(ops) == 0) return(f)
-    fout <- file.path(plot_tmp_dir, paste0(tools::file_path_sans_ext(basename(f)), "_incr.nc"))
-    if (!file.exists(fout) || force) {
-        fout_tmp <- paste0(fout, ".tmp_", Sys.getpid())
-        cmd <- paste0(cdo, " --pedantic -O -s ", paste(ops, collapse=" "), " ", f, " ", fout_tmp)
-        message("\nensure_increasing_grid(\"", basename(f), "\"): ", paste(ops, collapse=" "), " ...")
-        message("run `", cmd, "` ...")
-        if (system(cmd) != 0 || !file.exists(fout_tmp)) { unlink(fout_tmp); stop("ensure_increasing_grid(\"", f, "\"): `", cmd, "` failed") }
-        file.rename(fout_tmp, fout)
-    }
-    fout
-}
-# obs products mix longitude conventions: some run 0-360, others -180-180 -- all maps are best drawn on a
-# single, consistent convention. An exact, lossless re-indexing (`cdo sellonlatbox,0,360,-90,90`; verified
-# to reproduce the same values, not reinterpolate), not a regrid, so no caching/force-checking is strictly
-# needed, but done anyway since it still costs a full cdo pass on a potentially large global field
-ensure_lon_0_360 <- function(f) {
-    gd <- system(paste0(cdo, " --pedantic griddes ", f), intern=T)
-    xfirst <- suppressWarnings(as.numeric(sub(".*=\\s*", "", grep("^\\s*xfirst\\s*=", gd, value=T)[1])))
-    if (is.na(xfirst) || xfirst >= 0) return(f) # already 0-360 (or not a plain lonlat grid -- leave alone)
-    fout <- file.path(plot_tmp_dir, paste0(tools::file_path_sans_ext(basename(f)), "_lon0360.nc"))
-    if (!file.exists(fout) || force) {
-        fout_tmp <- paste0(fout, ".tmp_", Sys.getpid())
-        cmd <- paste0(cdo, " --pedantic -O -s sellonlatbox,0,360,-90,90 ", f, " ", fout_tmp)
-        message("\nensure_lon_0_360(\"", basename(f), "\"): shift to 0-360 lon convention ...")
-        message("run `", cmd, "` ...")
-        if (system(cmd) != 0 || !file.exists(fout_tmp)) { unlink(fout_tmp); stop("ensure_lon_0_360(\"", f, "\"): `", cmd, "` failed") }
-        file.rename(fout_tmp, fout)
-    }
-    fout
-}
 # `f` sliced to its depth index `k` (NULL: no slicing, used as is) -- a small, real intermediate file for
 # feeding into e.g. `anomaly_file()` below, or as an ordinary `plot.r` `data` entry. Written to
 # `plot_tmp_dir`, *not* next to `f` itself: `f` normally lives under a post.r output tree that some callers
@@ -270,36 +236,93 @@ anomaly_file <- function(f1, f2, fac1=1, fac2=1, has_level=F) {
 # map grid's several depth rows, used to do once per depth before). `gridname` (e.g. "woa" or
 # "buitenhuis_etal_2013_MarEDat20120716Diatoms") is the caller's own short tag for `target_f`'s grid, used
 # (instead of `target_f`'s own, often much longer, basename) to keep the cache filename short.
-remap_onto <- function(fin, target_f, griddes, gridname, depth_want=NULL) {
-    remap_op <- "remapycon"
-    dd <- nc_var_dims(fin)
-    depth_i <- depth_dim_of(dd)
-    outdir <- dirname(fin) # next to the unstructured input, not a separate tree
-    fout_all <- file.path(outdir, paste0(tools::file_path_sans_ext(basename(fin)), "_", remap_op, "_", gridname, if (!is.na(depth_i)) "_all", ".nc"))
-    if (!file.exists(fout_all) || force) {
-        fout_tmp <- paste0(fout_all, ".tmp_", Sys.getpid()) # write-then-rename: a killed run must not leave a
-                                                             # corrupt file that a later run's `file.exists(fout)` mistakes for done
-        cmd <- paste0(cdo, " --pedantic -L -O -s -P ", cdo_nthreads, " -", remap_op, ",", target_f, " -setgrid,", griddes, " ", fin, " ", fout_tmp)
-        message("\nremap_onto(): \"", basename(fin), "\" (", if (!is.na(depth_i)) "every depth" else "2d", ") onto \"", gridname, "\"'s grid ...")
-        message("run `", cmd, "` ...")
-        if (system(cmd) != 0 || !file.exists(fout_tmp)) {
-            unlink(fout_tmp)
-            stop("remap_onto(\"", fin, "\", \"", target_f, "\"): `", cmd, "` failed")
-        }
-        file.rename(fout_tmp, fout_all)
+# Returns a plot-ready version of `f`: on a strictly increasing, 0-360 lon/lat axis, and remapped (cdo
+# conservative `remapycon`) onto `target`'s own grid whenever `target` is given (the real model-onto-obs use,
+# `target` = another file) or `f` itself turns out curvilinear (then onto `remap_grid_want`/the global
+# `remap_grid` default instead, just to get `f` itself onto a plottable rectilinear grid). `griddes` [o]:
+# assigned to `f` first via `-setgrid` when given (FESOM's own unstructured output has no grid of its own).
+# Replaces the former separate ensure_rectilinear()/ensure_increasing_grid()/ensure_lon_0_360() + remap_onto()
+# quartet: every applicable cdo operator for a given `f` is chained into 1 pipe and cached as 1 output file
+# (under `plot_tmp_dir`, *never* next to `f` itself -- unlike this function's own former self, which wrote its
+# remap next to `fin`'s post.r tree; every temporary plotting file now stays confined to `plot_tmp_dir`/
+# `plot_path`) instead of writing 1 intermediate file per fix as before.
+# `gridname` [o]: a short tag for `target` in the cached filename, needed only when `target` is a file path
+# (its own basename would otherwise make an unwieldy/ambiguous cache name); unused when `target` is NULL.
+# `depth_want` [o]: only once actually remapped (`target` given, or `f` curvilinear) and `f` has a depth
+# dim -- after remapping at every depth (cached once, reused across different `depth_want` calls), also slice
+# to the depth nearest `depth_want` (a 2nd, cheap, separately cached step, as before).
+remap_onto <- function(f, target=NULL, griddes=NULL, gridname=NULL, depth_want=NULL, remap_grid_want=NULL) {
+    do_remap <- !is.null(target) || is_curvilinear(f)
+    remap_target <- if (!is.null(target)) target else if (!is.null(remap_grid_want)) remap_grid_want else remap_grid
+
+    # only meaningful (and only checked) when nothing is being remapped: a remap target's own grid (an
+    # explicit `target` file, or the always-increasing/0-360 `remap_grid`) is already well-formed, so a
+    # curvilinear/decreasing/wrong-lon-convention `f` is fully fixed by the remap alone
+    need_invertlat <- F; need_invertlon <- F; need_lonshift <- F
+    if (!do_remap) {
+        gd <- system(paste0(cdo, " --pedantic griddes ", f), intern=T)
+        axinc <- function(name) suppressWarnings(as.numeric(sub(".*=\\s*", "", grep(paste0("^\\s*", name, "\\s*="), gd, value=T)[1])))
+        xfirst <- suppressWarnings(as.numeric(sub(".*=\\s*", "", grep("^\\s*xfirst\\s*=", gd, value=T)[1])))
+        xinc <- axinc("xinc")
+        need_invertlat <- !is.na(axinc("yinc")) && axinc("yinc") < 0
+        need_invertlon <- !is.na(xinc) && xinc < 0
+        # a regular, increasing, already-"0-360-ish" lonlat grid can still have its own seam sitting
+        # somewhere other than lon 0/360 (e.g. GLODAP's native xfirst=20.5, vs. the canonical half-cell
+        # start xinc/2=0.5) -- not just the "-180 to 180" case (xfirst<0) the old check alone caught. Both
+        # get re-seated onto the same canonical 0.5-359.5-ish start the same way: `sellonlatbox,0,360`
+        # on a grid cdo recognizes as cyclic does a real wraparound reorder, not just a clip (confirmed by
+        # the existing xfirst<0 case's own cached output), so this also fixes a merely-offset positive start
+        canon_first <- if (!is.na(xinc)) abs(xinc)/2 else 0.5
+        need_lonshift <- !is.na(xfirst) && !is.na(canon_first) && abs(((xfirst - canon_first + 180) %% 360) - 180) > 1e-6
     }
-    if (is.na(depth_i)) return(fout_all) # 2d: nothing further to slice
+
+    # applied left-to-right here; cdo itself chains right-to-left, so the actual command reverses this
+    ops <- c(if (!is.null(griddes)) paste0("setgrid,", griddes),
+             if (do_remap) paste0("remapycon,", remap_target),
+             if (need_invertlat) "invertlat",
+             if (need_invertlon) "invertlon",
+             if (need_lonshift) "sellonlatbox,0,360,-90,90")
+
+    dd <- nc_var_dims(f)
+    depth_i <- depth_dim_of(dd)
+    has_depth <- do_remap && !is.na(depth_i) # depth-slicing (below) only ever applied to an actual remap
+
+    if (length(ops) == 0) {
+        fout_all <- f # nothing to fix
+    } else {
+        tag <- if (do_remap) (if (!is.null(gridname)) gridname else if (!is.null(target)) tools::file_path_sans_ext(basename(target)) else remap_target) else NULL
+        suffix <- paste(c(if (do_remap) paste0("remapycon_", tag), if (need_invertlat) "invertlat",
+                           if (need_invertlon) "invertlon", if (need_lonshift) "lon0360"), collapse="_")
+        fout_all <- file.path(plot_tmp_dir, paste0(tools::file_path_sans_ext(basename(f)), "_", suffix, if (has_depth) "_all", ".nc"))
+        redo <- if (do_remap) force_remap else force # `force_remap`, not plain `force`, for the expensive
+                                                       # remap case -- see its own comment above; the cheap
+                                                       # invertlat/invertlon/lon-shift-only case keeps using
+                                                       # plain `force`, as it always did
+        if (!file.exists(fout_all) || redo) {
+            fout_tmp <- paste0(fout_all, ".tmp_", Sys.getpid()) # write-then-rename: a killed run must not leave a
+                                                                 # corrupt file that a later run's `file.exists(fout)` mistakes for done
+            cmd <- paste0(cdo, " --pedantic -L -O -s -P ", cdo_nthreads_remapcon, " -", paste(rev(ops), collapse=" -"), " ", f, " ", fout_tmp)
+            message("\nremap_onto(): \"", basename(f), "\": ", paste(ops, collapse=" | "), " ...")
+            message("run `", cmd, "` ...")
+            if (system(cmd) != 0 || !file.exists(fout_tmp)) {
+                unlink(fout_tmp)
+                stop("remap_onto(\"", f, "\"): `", cmd, "` failed")
+            }
+            file.rename(fout_tmp, fout_all)
+        }
+    }
+    if (!has_depth) return(fout_all) # no remap at all, or a remap with nothing further to slice
 
     if (is.null(depth_want)) depth_want <- 0
     k <- nearest_idx(dd$vals[[depth_i]], depth_want)
     depth_val <- round(dd$vals[[depth_i]][k], 1)
-    fout <- file.path(outdir, paste0(tools::file_path_sans_ext(basename(fin)), "_", remap_op, "_", gridname, "_", depth_val, ".nc"))
+    fout <- file.path(plot_tmp_dir, paste0(tools::file_path_sans_ext(basename(fout_all)), "_lev", depth_val, ".nc"))
     if (!file.exists(fout) || force) {
         fout_tmp <- paste0(fout, ".tmp_", Sys.getpid())
         cmd <- paste0(cdo, " --pedantic -O -s sellevidx,", k, " ", fout_all, " ", fout_tmp)
-        message("\nremap_onto(): slice depth ", depth_val, " (levidx=", k, ") from the cached full-depth remap of \"", basename(fin), "\" onto \"", gridname, "\"'s grid ...")
+        message("\nremap_onto(): slice depth ", depth_val, " (levidx=", k, ") from the cached full-depth remap of \"", basename(f), "\" ...")
         message("run `", cmd, "` ...")
-        if (system(cmd) != 0 || !file.exists(fout_tmp)) { unlink(fout_tmp); stop("remap_onto(\"", fin, "\", \"", target_f, "\"): `", cmd, "` failed") }
+        if (system(cmd) != 0 || !file.exists(fout_tmp)) { unlink(fout_tmp); stop("remap_onto(\"", f, "\"): `", cmd, "` failed") }
         file.rename(fout_tmp, fout)
     }
     fout
@@ -311,14 +334,14 @@ map_zlab <- function(varlabel, f, varname=NULL) {
     units <- sub("^\\[(.*)\\]$", "\\1", units) # some files store units already bracketed, e.g. "[mmol/m3]"
     if (nzchar(units)) paste0(varlabel, " [", units, "]") else varlabel
 }
-anomaly_zlab_of <- function(f, varname=NULL) {
+anomaly_zlab_of <- function(varlabel, f, varname=NULL) {
     if (is.null(varname)) varname <- nc_var_dims(f)$varname
     units <- var_units(f, varname)
     units <- sub("^\\[(.*)\\]$", "\\1", units)
-    if (nzchar(units)) paste0("anomaly [", units, "]") else "anomaly"
+    paste0(varlabel, " anomaly", if (nzchar(units)) paste0(" [", units, "]"))
 }
 # a panel's label/zname: "<data product or model label> (<varname>[, <depth> m])"
-panel_label <- function(lbl, varname, depth_m=NULL) paste0(lbl, " (", varname, if (!is.null(depth_m)) paste0(", ", round(depth_m), " m") else "", ")")
+panel_label <- function(lbl, varname, depth_m=NULL, area=NULL) paste0(lbl, " (", varname, if (!is.null(depth_m)) paste0(", ", round(depth_m), " m") else "", if (!is.null(area)) paste0(", ", area) else "", ")")
 # `d`'s own `fac` (e.g. unit conversion, sign flip), or 1 (no-op) if not given
 fac_of <- function(d) if (is.null(d$fac)) 1 else d$fac
 # 1 dataset entry `d` (e.g. `setup`/`varname`/optionally `model`/`experiment`/`variant`/`from`/`to`)'s
@@ -333,17 +356,34 @@ fac_of <- function(d) if (is.null(d$fac)) 1 else d$fac
 # tagged with their actual target grid instead (see namelist.post_data_oce.r's lewis_etal_2022/cmems OC-CCI
 # blocks) -- tried as a fallback *after* "gn" comes up empty, so a dataset whose other modes (e.g. zonmean)
 # are still plain "gn" keeps finding those too, with no mode-specific entry needed.
+# memoized directory listings for data_files() below -- `ddir` (built inside `find_grid()`) depends only on
+# pathpost/setup/mode_name/varname, not on area/model/experiment/variant/from/to/grid, but a namelist's own
+# area loop (e.g. reccap2/g19) asks data_files() for the *same* ddir many times per obs key/mode, each
+# previously paying a fresh `dir.exists()` + `Sys.glob()` filesystem round-trip -- expensive on a
+# networked/parallel filesystem. 1 real `list.files()` per distinct ddir (cached here, keyed by ddir, for
+# the rest of this R session), every later call for that ddir matching its own pattern against the cached
+# listing in memory instead.
+data_files_dir_cache <- new.env(parent=emptyenv())
 data_files <- function(d, mode_name) {
     find_grid <- function(grid) {
-        unlist(lapply(pathpost, function(pp_i) {
+        # each entry: list(hits=<character>, tried=<character>) for 1 `pathpost` entry; combined below --
+        # returned rather than accumulated via `<<-`, so this stays an ordinary, side-effect-free closure
+        per_path <- lapply(pathpost, function(pp_i) {
             ddir <- file.path(pp_i, d$setup, mode_name, d$varname)
-            if (!dir.exists(ddir)) return(character(0))
             variant <- if (!is.null(d$variant)) d$variant else "r1i1p1f1"
             # `d$area` [o]: post.r's own `area` job field (e.g. "NH"/"SH") lands in fout right after
             # mode_name[_depth], before setup -- without it, the bare wildcard after mode_name would match
             # every area (and no-area) variant alike, so a caller with >1 area (e.g. a_ice NH vs SH) must
             # set it to disambiguate which one it wants
-            pattern <- paste0(d$varname, "_*_", mode_name, "*",
+            # `d$level_fout` [o]: post.r's own `level_fout` job field (e.g. "100m") -- when a var's depths
+            # each landed in their own separate file (e.g. expCproxy/DetC/idetz2c), set this to the exact
+            # depth wanted instead of the bare wildcard, which would otherwise match every depth variant
+            # alike (and be ambiguous about which one came back). Trailing "*" kept after it (not a fully
+            # exact "_<level_fout>_<area>...") so the still-unset-by-default `d$area` segment right after
+            # it (post.r's own fout always carries an explicit area, "global" when none was requested) is
+            # still absorbed the same way the bare wildcard always did -- else this would also need an
+            # explicit "_global" fallback whenever `d$area` is NULL
+            pattern <- paste0(d$varname, "_*_", mode_name, if (!is.null(d$level_fout)) paste0("_", d$level_fout, "*") else "*",
                                if (!is.null(d$area)) paste0("_", d$area),
                                "_", d$setup,
                                if (!is.null(d$model)) paste0("_", d$model),
@@ -351,15 +391,51 @@ data_files <- function(d, mode_name) {
                                "_", variant, "_", grid,
                                if (!is.null(d$from) && !is.null(d$to)) paste0("_", d$from, "-", d$to),
                                ".nc")
-            Sys.glob(file.path(ddir, pattern))
-        }))
+            fpattern <- file.path(ddir, pattern)
+
+            if (!exists(ddir, envir=data_files_dir_cache, inherits=F)) {
+                assign(ddir, if (dir.exists(ddir)) list.files(ddir, full.names=T) else character(0), envir=data_files_dir_cache)
+            }
+            listing <- get(ddir, envir=data_files_dir_cache, inherits=F)
+            dir_missing <- length(listing) == 0 && !dir.exists(ddir) # `dir.exists()` here is cheap: only
+                                                                       # reached once the cached listing is
+                                                                       # already known empty, just to word
+                                                                       # the 0-found message correctly
+            hits <- if (length(listing) == 0) character(0) else {
+                h <- listing[grepl(utils::glob2rx(pattern), basename(listing))]
+                # the comment above already notes the bare wildcard matches every area variant alike when
+                # `d$area` is unset -- normally harmless (NH/SH-style callers always set `area` on both
+                # sides, so this path is never hit for them), but a reccap2-/g19-masked variant now
+                # commonly coexists right next to the unmasked (global) file for the *same* dataset/mode
+                # (`add_region_masks()` in the post namelists), so an unset `d$area` (wanting *only* the
+                # global file) must drop those
+                if (is.null(d$area)) h <- h[!grepl("_(reccap2-[a-z]+|g19-[A-Za-z0-9-]+)_", basename(h))]
+                h
+            }
+            list(hits=hits, tried=paste0(fpattern, if (dir_missing) " (dir does not exist)"))
+        })
+        list(hits=unlist(lapply(per_path, "[[", "hits")), tried=unlist(lapply(per_path, "[[", "tried")))
     }
-    files <- find_grid("gn")
-    if (length(files) == 0 && !is.null(d$grid)) files <- find_grid(d$grid)
+    r <- find_grid("gn")
+    files <- r$hits; tried <- r$tried # every full fpattern actually tried, across pathpost entries and grid
+                                        # fallback, for the 0-found message below -- kept even when `ddir`
+                                        # doesn't exist, so that case is visible too
+    if (length(files) == 0 && !is.null(d$grid)) {
+        r2 <- find_grid(d$grid)
+        files <- r2$hits; tried <- c(tried, r2$tried)
+    }
     if (length(files) == 0) message("--> data_files(): 0 file(s) found for setup=\"", d$setup, "\", mode=\"", mode_name, "\", varname=\"", d$varname, "\"",
                                     if (!is.null(d$model)) paste0(", model=\"", d$model, "\""),
                                     if (!is.null(d$area)) paste0(", area=\"", d$area, "\""),
-                                    " (tried grid=\"gn\"", if (!is.null(d$grid)) paste0(" and grid=\"", d$grid, "\""), ")")
+                                    " (tried grid=\"gn\"", if (!is.null(d$grid)) paste0(" and grid=\"", d$grid, "\""), "):\n",
+                                    paste0("    ", tried, collapse="\n"))
+    # a caller expecting exactly 1 match (most do) only learns the *count* from `length(files)` -- print
+    # which files those actually are too, same as the 0-found case above, so a caller's own "expected 1
+    # match, got N" message doesn't have to re-derive or re-print them itself
+    if (length(files) > 1) message("--> data_files(): ", length(files), " file(s) found for setup=\"", d$setup, "\", mode=\"", mode_name, "\", varname=\"", d$varname, "\"",
+                                    if (!is.null(d$model)) paste0(", model=\"", d$model, "\""),
+                                    if (!is.null(d$area)) paste0(", area=\"", d$area, "\""),
+                                    ":\n", paste0("    ", files, collapse="\n"))
     files
 }
 
@@ -605,6 +681,19 @@ data_label <- function(d) {
     if (nzchar(units)) paste0(d$label, " [", units, "]") else d$label
 }
 
+# a depth/level axis is usually in meters and can span thousands (e.g. 0-6000 m); shown as-is, the tick
+# labels get long and crowd into each other in a dense n x m grid -- switch to km whenever many of the
+# axis's own values are that large. `values` can be any nesting of numeric vectors (unlist()ed here).
+# an absolute count (not a majority fraction): depth axes are typically much denser near the surface
+# than at depth (e.g. FESOM's 47 levels: 2.5, 7.5, 15, ..., 6125 m), so only ~track-half the *samples*
+# may exceed 1000 m even when the axis clearly spans deep enough to want km -- a fraction threshold
+# would systematically miss exactly that common case
+want_depth_km <- function(values) {
+    v <- abs(unlist(values))
+    v <- v[is.finite(v)]
+    sum(v > 1000) >= 5
+}
+
 # time dim with "<unit> since <origin>" (s/min/h/d), cdo's "day as %Y%m%d" or "month as %Y%m.%f" units
 # --> POSIXct; else unchanged
 maybe_time_axis <- function(dimname, vals, units) {
@@ -701,6 +790,106 @@ for (ploti in seq_along(plots)) {
     job <- plots[[ploti]]
     message("\n************************************************************")
     message("plot ", ploti, "/", length(plots), " ...")
+
+    # grid of line panels (`z` omitted in image.plot.nxm -- e.g. the *fldmean family's reccap2/g19/global
+    # area grid, 1 line-plot panel per area instead of 1 shared panel with every area overlaid): `grid_datas`
+    # replaces `datas`, 1 entry per panel (itself a list of per-line dataset-spec entries, same shape as an
+    # ordinary `datas` entry -- NULL for an empty panel slot), laid out via `n`/`m` same as the map grids'
+    # own `n`/`m`. Entirely separate from the rest of this loop (below) -- `next` at the end skips it
+    job_grid_datas <- job_get(job, "grid_datas")
+    if (!is.null(job_grid_datas)) {
+        if (is.null(job_get(job, "fout"))) stop("plot ", ploti, " has no `fout`")
+        fouts_all <- resolve_fout(job, ploti)
+        message("--> fout = ", paste0("\"", fouts_all, "\"", collapse=", "))
+        fouts <- check_fouts(fouts_all, ploti)
+        if (length(fouts) == 0) next
+        if (dry) {
+            message("--> `dry` = T --> skip actually plotting")
+            next
+        }
+        job_plot_from <- job_get(job, "plot_from", plot_from)
+        job_plot_to <- job_get(job, "plot_to", plot_to)
+
+        nplots_grid <- length(job_grid_datas)
+        x_grid <- vector("list", nplots_grid); y_grid <- vector("list", nplots_grid)
+        col_grid <- vector("list", nplots_grid); lty_grid <- vector("list", nplots_grid)
+        lwd_grid <- vector("list", nplots_grid); lab_grid <- vector("list", nplots_grid)
+        ylab_grid <- NULL; is_depth_grid <- NULL # both set once, from the 1st line actually read (every
+            # line in a `grid_datas` job is the same variable/mode, so this is the same for all of them)
+        for (pi in seq_len(nplots_grid)) {
+            panel_job_datas <- job_grid_datas[[pi]]
+            if (is.null(panel_job_datas) || length(panel_job_datas) == 0) next # empty panel slot
+
+            panel_datas <- lapply(seq_along(panel_job_datas),
+                                   function(li) read_data(panel_job_datas[[li]], ploti, paste0(pi, ".", li), job_plot_from, job_plot_to))
+            xi <- vector("list", length(panel_datas)); yi <- xi
+            for (li in seq_along(panel_datas)) {
+                dm <- panel_datas[[li]]
+                if (length(dm$dims) != 1) {
+                    stop("plot ", ploti, " (grid_datas panel ", pi, ", line ", li, "): expected exactly 1 remaining dim, got ",
+                         length(dm$dims), " (", paste(dm$dims, collapse=", "), ")")
+                }
+                # depth profile (e.g. post.r's "timmean_fldmean" on a 3D var): value on x, depth on y;
+                # else (e.g. "ymonmean_fldmean"/"yseasmean_fldmean" of a 2D var): dim (month/season) on x,
+                # value on y -- detected from the data's own dim name, not a job-level flag, since it's
+                # already unambiguous and avoids the caller having to know/declare it per mode_name
+                is_depth <- !is.na(match(dm$dims[1], known_depth_dimnames))
+                if (is.null(is_depth_grid)) is_depth_grid <- is_depth
+                dv <- if (!is.null(dm$dimvals$timep)) dm$dimvals$timep else maybe_time_axis(dm$dims[1], dm$dimvals[[1]], dm$dimunits[1])
+                if (is_depth) {
+                    xi[[li]] <- as.vector(dm$data); yi[[li]] <- dv
+                } else {
+                    if (inherits(dv, "POSIXct") && length(dv) %in% c(4, 12)) { # ymon/yseas climatology: sort by
+                        # month/season, not absolute year (cdo's ymonmean/yseasmean timestamps can land on
+                        # different, non-chronological years per step, and obs/model differ anyway)
+                        key <- if (length(dv) == 12) as.POSIXlt(dv, tz="UTC")$mon + 1 else as.POSIXlt(dv, tz="UTC")$mon %/% 3 + 1
+                        if (anyDuplicated(key)) stop("plot ", ploti, " (grid_datas panel ", pi, ", line ", li, "): ", length(dv),
+                                                      " time steps but not that many different months/seasons: ", paste(key, collapse=", "))
+                        ord <- order(key)
+                        dv <- sort(key); dm$data <- as.vector(dm$data)[ord]
+                    }
+                    xi[[li]] <- dv; yi[[li]] <- as.vector(dm$data)
+                }
+                if (is.null(ylab_grid)) ylab_grid <- fmt_label(job_get(job, "ylab", data_label(dm)))
+            } # for li
+            x_grid[[pi]] <- xi; y_grid[[pi]] <- yi
+            col_grid[[pi]] <- sapply(seq_along(panel_job_datas), function(li) job_get(panel_job_datas[[li]], "col", default_cols[(li - 1) %% length(default_cols) + 1]))
+            lty_grid[[pi]] <- sapply(panel_job_datas, function(dj) job_get(dj, "lty", 1))
+            lwd_grid[[pi]] <- sapply(panel_job_datas, function(dj) job_get(dj, "lwd", 1))
+            lab_grid[[pi]] <- sapply(panel_datas, "[[", "label") # dataset name only, no units (unlike data_label()) -- this legend already repeats per panel 11x, units add clutter without adding information (every line in 1 plot shares the same variable/units anyway)
+        } # for pi
+        names(x_grid) <- job_get(job, "panel_labels")
+
+        depth_label_grid <- "Depth [m]"
+        if (isTRUE(is_depth_grid) && want_depth_km(y_grid)) {
+            y_grid <- lapply(y_grid, function(yi) lapply(yi, function(v) v/1000))
+            depth_label_grid <- "Depth [km]"
+        }
+
+        job_n <- job_get(job, "n"); job_m <- job_get(job, "m")
+        job_contour_width <- job_get(job, "width", contour_width); job_contour_height <- job_get(job, "height", contour_height)
+        # `ylim` (reversed, shallow at top) for a depth profile -- image.plot.nxm's line mode takes it via
+        # its own `...`, same convention as its z-mode's existing `is_depth_y` handling further up this file
+        ylim_grid <- if (isTRUE(is_depth_grid)) rev(range(unlist(y_grid), finite=T)) else NULL
+        for (fout in fouts) {
+            message("--> plot \"", fout, "\" ...")
+            # `plot_type`/`plotname` (not "active" + a device plot.r opens itself): image.plot.nxm() now opens
+            # its own, correctly n x m-scaled device directly for line_mode too (same single-source-of-truth
+            # sizing z-mode's own grid jobs already use just above) -- a fixed-size device opened here,
+            # independent of `n`/`m`, is what previously squeezed every panel of a >1-panel grid into a
+            # sliver sized for just 1
+            ext <- tolower(tools::file_ext(fout))
+            args <- list(x=x_grid, y=y_grid, n=job_n, m=job_m,
+                         xlab=if (isTRUE(is_depth_grid)) ylab_grid else "year",
+                         ylab=if (isTRUE(is_depth_grid)) depth_label_grid else ylab_grid,
+                         line_col=col_grid, line_lty=lty_grid, line_lwd=lwd_grid, line_labels=lab_grid,
+                         plot_type=ext, plotname=fout, res=res, family=if (ext == "pdf") family_pdf else family_png,
+                         contour_width=job_contour_width, contour_height=job_contour_height, mgp=mgp, tcl=tcl)
+            if (!is.null(ylim_grid)) args$ylim <- ylim_grid
+            do.call(image.plot.nxm, args) # opens *and* closes (incl. crop/embed) its own device itself now -- no separate `my_dev.off()` here
+        } # for fout
+        next
+    } # if grid_datas job
 
     job_datas <- job_get(job, "datas")
     if (is.null(job_datas) || length(job_datas) == 0) stop("plot ", ploti, " has no `datas`")
@@ -1047,6 +1236,10 @@ for (ploti in seq_along(plots)) {
                 }
                 dims_ordered[[datai]] <- list(names=dm$dims[ord], units=dm$dimunits[ord])
             }
+            if (is_depth_y && want_depth_km(y)) {
+                y <- lapply(y, function(v) v/1000)
+                for (datai in seq_along(dims_ordered)) dims_ordered[[datai]]$units[2] <- "km"
+            }
             znames <- sapply(datas, "[[", "label")
 
             if (job_get(job, "anom", F)) {
@@ -1072,7 +1265,8 @@ for (ploti in seq_along(plots)) {
             # plots are the difference itself, so keep their full range -- clipping it would hide exactly
             # the (potentially large) bias regions an anomaly plot exists to show
             # `zlim_quantiles` also needs the full range: its min and max are the ends of the colorbar
-            zlim <- job_get(job, "zlim", if (job_get(job, "anom", F) || !is.null(job_get(job, "zlim_quantiles"))) range(z, finite=T, na.rm=T)
+            zlevels_job <- job_get(job, "zlevels") # explicit break points take precedence over `zlim_quantiles` below
+            zlim <- job_get(job, "zlim", if (!is.null(zlevels_job) || job_get(job, "anom", F) || !is.null(job_get(job, "zlim_quantiles"))) range(z, finite=T, na.rm=T)
                                           else quantile(unlist(z), probs=c(0.1, 0.9), na.rm=T))
             nlevels <- job_get(job, "nlevels", 11)
             # default to the *last* dataset's label (by convention the model, e.g. "salt", vs. the 1st/obs
@@ -1081,40 +1275,52 @@ for (ploti in seq_along(plots)) {
             zlab <- fmt_label(job_get(job, "zlab", data_label(datas[[length(datas)]])))
 
             message("--> contour plot (", ndata, " panel(s), zlim = [", round(zlim[1], 3), ", ", round(zlim[2], 3), "]) ...")
-            ip_args <- list(zlim=zlim, nlevels=nlevels, anom_colorbar=job_get(job, "anom_colorbar"))
-            zq <- job_get(job, "zlim_quantiles")
-            if (!is.null(zq)) {
-                zlevels <- as.numeric(stats::quantile(unlist(z), zq, na.rm=T))
-                if (zlevels[1] < zlevels[2]) {
-                    message("--> `zlim_quantiles` = ", paste(zq, collapse=", "), ": zoom colorbar to [", signif(zlevels[1], 3), ", ", signif(zlevels[2], 3), "]")
-                    ip_args <- c(ip_args, list(zlevels=zlevels, axis.zoom=T))
+            ip_args <- list(zlim=zlim, nlevels=nlevels)
+            if (!is.null(zlevels_job)) {
+                # `image.plot.pre()` uses user-given `zlevels` exactly as given (no padding, unlike its own
+                # `pretty()`-computed levels, which it stretches to `zlim` at both ends -- see its lines ~104-112)
+                # -- pad here the same way, so data outside the fixed breaks still gets a catch-all bin instead
+                # of being clipped off the colorbar entirely
+                zlevels_eff <- zlevels_job
+                if (zlevels_eff[1] > zlim[1]) zlevels_eff <- c(zlim[1], zlevels_eff)
+                if (zlevels_eff[length(zlevels_eff)] < zlim[2]) zlevels_eff <- c(zlevels_eff, zlim[2])
+                message("--> `zlevels` given: use ", length(zlevels_eff), " level(s) [", paste(range(zlevels_eff), collapse=", "), "]",
+                        if (length(zlevels_eff) != length(zlevels_job)) " (padded with the data's own zlim to cover outliers)")
+                ip_args <- c(ip_args, list(zlevels=zlevels_eff))
+            } else {
+                zq <- job_get(job, "zlim_quantiles")
+                if (!is.null(zq)) {
+                    zlevels <- as.numeric(stats::quantile(unlist(z), zq, na.rm=T))
+                    if (zlevels[1] < zlevels[2]) {
+                        message("--> `zlim_quantiles` = ", paste(zq, collapse=", "), ": zoom colorbar to [", signif(zlevels[1], 3), ", ", signif(zlevels[2], 3), "]")
+                        ip_args <- c(ip_args, list(zlevels=zlevels, axis.zoom=T))
+                    }
                 }
             }
-            ip <- do.call(image.plot.pre, ip_args)
-            # scale both dimensions by the panel grid shape -- a fixed size squeezes multi-row/-column map
-            # grids more the more rows/columns they have; only kicks in when the job explicitly sets `n`/`m`
-            # (the map family), so every other caller keeps the original, unscaled sizing unchanged. each
-            # panel is a lon-lat map (~2:1), using `contour_height` as the per-row unit (so per-column width
-            # = 2x that); on top, a fixed overhead for the chrome that does NOT grow with the grid (left
-            # y-axis label, bottom x-axis label, the 1 shared colorbar) -- without it, a small grid (e.g. 3
-            # cols x 6 rows) comes out far narrower than its panels need, since the per-panel budget alone
-            # isn't enough to also fit that chrome
-            job_n_rows <- job_get(job, "n", 1)
-            job_m_cols <- job_get(job, "m")
-            if (is.null(job_m_cols)) {
-                width <- if (ndata > 1) contour_width else contour_width/1.3
-                height <- contour_height*job_n_rows
-            } else {
-                width <- 2*contour_height*job_m_cols + 0.15*contour_width
-                height <- contour_height*job_n_rows + 0.15*contour_height
+            # generic passthrough: any other image.plot.pre() formal arg the job sets directly (e.g. via a
+            # namelist's own `ip_opts`, see namelist.plot_fesom_recom_eval.r's `modifyList(main_job,
+            # ip_opts_timmean)`) that isn't already computed above (zlim/nlevels/zlevels/axis.zoom) -- lets a
+            # namelist override anom_colorbar/center_around/cols/palname/method/... by simply setting that
+            # job field, with no corresponding forwarding line needed here per argument
+            for (nm in setdiff(names(formals(image.plot.pre)), c(names(ip_args), "verbose"))) {
+                val <- job_get(job, nm)
+                if (!is.null(val)) ip_args[[nm]] <- val
             }
-            open_dev(width, height)
+            ip <- do.call(image.plot.pre, ip_args)
             axlab <- function(i) if (is_month_x && i == 1) "Month"
                                   else if (is_season_x && i == 1) "Season"
                                   else if (inherits(x[[1]], "POSIXct") && i == 1 || inherits(y[[1]], "POSIXct") && i == 2) "time"
                                   else fmt_label(axis_label(dims_ordered[[1]]$names[i], dims_ordered[[1]]$units[i]))
+            # `plot_type`/`plotname` (not "active" + plot.r's own `open_dev()`): image.plot.nxm() now opens
+            # its own, correctly n x m-scaled device directly (resolving `n`/`m` itself via its internal
+            # n2mfrow() whenever the job doesn't set them, same as `dry`=T already did) -- single source of
+            # truth for that sizing, instead of a 2nd copy of it here just to pre-size a device to hand over
+            ext <- tolower(tools::file_ext(fout))
             args <- list(x=x, y=y, z=z, ip=ip, xlab=axlab(1), ylab=axlab(2),
-                         zlab=zlab, znames_labels=znames, plot_type="active")
+                         zlab=zlab, znames_labels=znames, plot_type=ext, plotname=fout,
+                         res=res, family=if (ext == "pdf") family_pdf else family_png,
+                         contour_width=contour_width, contour_height=contour_height, mgp=mgp, tcl=tcl,
+                         n=job_get(job, "n"), m=job_get(job, "m"))
             if (is_depth_y) args$ylim <- job_get(job, "ylim", rev(range(unlist(y), finite=T)))
             if (is_month_x) { args$x_at <- 1:12; args$x_labels <- month.abb }
             if (is_season_x) { args$x_at <- 1:4; args$x_labels <- c("JFM", "AMJ", "JAS", "OND") }
@@ -1125,97 +1331,94 @@ for (ploti in seq_along(plots)) {
                 length(d) > 1 && !isTRUE(all.equal(d, rep(d[1], length(d))))
             }
             if (any(sapply(c(x, y), is_irregular))) args$useRaster <- F
-            job_n <- job_get(job, "n"); if (!is.null(job_n)) args$n <- job_n
-            job_m <- job_get(job, "m"); if (!is.null(job_m)) args$m <- job_m
             job_add_contour <- job_get(job, "add_contour"); if (!is.null(job_add_contour)) args$add_contour <- job_add_contour
             message("\nrun image.plot.nxm with args:")
-            cat(capture.output(str(args)), sep="\n")
-            do.call(image.plot.nxm, args)
+            cat(capture.output(str(args, vec.len=100)), sep="\n")
+            do.call(image.plot.nxm, args) # `plot_type`="png"/"pdf": opens *and* closes (incl. crop/embed) its own device itself now -- no separate `my_dev.off()` here
 
-            message("\nrun `my_dev.off(", fout, ") ...")
-            my_dev.off(fout)
-
-            # data 1 minus data 2, on the axes of data 1 (ndata == 2); data 1 minus each of data 2..ndata,
-            # each on *that* dataset's own axes, combined into 1 (ndata - 1)-panel plot sharing 1 colorbar
-            # (ndata > 2, e.g. "model minus woa" + "model minus phc" in 1 figure instead of 2 separate ones).
-            # data 1 is always the common reference (e.g. the model, see callers' own `main_datas` ordering);
-            # a data i entry's own `anom_reverse`=T flips just that pair to "data i minus data 1" instead
+            # the last dataset minus each other one, each on *that* other dataset's own axes, combined into 1
+            # (ndata - 1)-panel plot sharing 1 colorbar (ndata > 2, e.g. "model minus woa" + "model minus phc"
+            # in 1 figure instead of 2 separate ones). The *last* dataset is always the common reference (e.g.
+            # the model, see callers' own `main_datas` ordering -- same convention as this job's own main-plot
+            # `zlab` default a bit above, `data_label(datas[[length(datas)]])`); a data i entry's own
+            # `anom_reverse`=T flips just that pair to "data i minus the reference" instead
             if (isTRUE(job_get(job, "anomaly", F))) {
                 fout_anom <- sub("(\\.[^./]+)$", "_anom\\1", fout)
+                ref_i <- ndata # the reference (e.g. the model) is always the *last* entry
                 if (ndata < 2) {
                     message("--> `anomaly` = T needs >= 2 datasets, not ", ndata, " --> skip")
                 } else if (file.exists(fout_anom) && !force) {
                     message("--> \"", fout_anom, "\" already exists and `force` = F --> skip")
                 } else if (ndata == 2) {
-                    if (!isTRUE(job_get(job, "same_units", F)) && !same_units(datas[[1]]$units, datas[[2]]$units)) {
-                        message("--> `anomaly` = T but units differ (\"", datas[[1]]$units, "\" vs \"", datas[[2]]$units,
+                    oi <- 1 # the only non-reference entry when ndata == 2
+                    if (!isTRUE(job_get(job, "same_units", F)) && !same_units(datas[[ref_i]]$units, datas[[oi]]$units)) {
+                        message("--> `anomaly` = T but units differ (\"", datas[[ref_i]]$units, "\" vs \"", datas[[oi]]$units,
                                 "\"): set `fac` and `same_units` = T --> skip \"", fout_anom, "\"")
                     } else {
                         srt <- function(v) order(as.numeric(v))
-                        ox1 <- srt(x[[1]]); oy1 <- srt(y[[1]]); ox2 <- srt(x[[2]]); oy2 <- srt(y[[2]])
-                        xa <- as.numeric(x[[1]])[ox1]; ya <- as.numeric(y[[1]])[oy1]
-                        x2 <- as.numeric(x[[2]])[ox2]; y2 <- as.numeric(y[[2]])[oy2]; z2 <- z[[2]][ox2, oy2, drop=F]
+                        oxr <- srt(x[[ref_i]]); oyr <- srt(y[[ref_i]]); oxi <- srt(x[[oi]]); oyi <- srt(y[[oi]])
+                        xa <- as.numeric(x[[ref_i]])[oxr]; ya <- as.numeric(y[[ref_i]])[oyr]
+                        xi <- as.numeric(x[[oi]])[oxi]; yi <- as.numeric(y[[oi]])[oyi]; zi <- z[[oi]][oxi, oyi, drop=F]
                         # identical axes: no interpolation, since fields gives NA also for an NA neighbor with weight 0, which would grow the mask
-                        if (!isTRUE(all.equal(x2, xa)) || !isTRUE(all.equal(y2, ya))) z2 <- fields::interp.surface.grid(list(x=x2, y=y2, z=z2), list(x=xa, y=ya))$z
-                        rev2 <- isTRUE(datas[[2]]$anom_reverse)
-                        z1s <- z[[1]][ox1, oy1, drop=F]
-                        anom <- if (rev2) z2 - z1s else z1s - z2
+                        if (!isTRUE(all.equal(xi, xa)) || !isTRUE(all.equal(yi, ya))) zi <- fields::interp.surface.grid(list(x=xi, y=yi, z=zi), list(x=xa, y=ya))$z
+                        revi <- isTRUE(datas[[oi]]$anom_reverse)
+                        zrs <- z[[ref_i]][oxr, oyr, drop=F]
+                        anom <- if (revi) zi - zrs else zrs - zi
                         if (!any(is.finite(anom))) {
-                            message("--> no overlap of data 1 and data 2 --> skip \"", fout_anom, "\"")
+                            message("--> no overlap of data ", ref_i, " and data ", oi, " --> skip \"", fout_anom, "\"")
                         } else {
                             zm <- as.numeric(stats::quantile(abs(anom), 0.99, na.rm=T))
                             if (zm == 0) zm <- max(abs(anom), na.rm=T)
                             if (zm == 0) zm <- 1
                             zlim_a <- job_get(job, "anomaly_zlim", c(-zm, zm))
                             anom[is.finite(anom)] <- pmax(pmin(anom[is.finite(anom)], zlim_a[2]), zlim_a[1]) # colors of the ends for outliers
-                            # time axis as given by the 1st dataset
-                            xa_plot <- if (inherits(x[[1]], "POSIXct")) x[[1]][ox1] else xa
-                            ya_plot <- if (inherits(y[[1]], "POSIXct")) y[[1]][oy1] else ya
+                            # time axis as given by the reference dataset
+                            xa_plot <- if (inherits(x[[ref_i]], "POSIXct")) x[[ref_i]][oxr] else xa
+                            ya_plot <- if (inherits(y[[ref_i]], "POSIXct")) y[[ref_i]][oyr] else ya
                             args_a <- args
                             args_a$x <- list(xa_plot); args_a$y <- list(ya_plot); args_a$z <- list(anom)
                             args_a$ip <- image.plot.pre(zlim=zlim_a, nlevels=nlevels, anom_colorbar=T)
-                            args_a$zlab <- fmt_label(job_get(job, "anomaly_zlab", if (nzchar(datas[[1]]$units)) paste0("anomaly [", datas[[1]]$units, "]") else "anomaly"))
-                            args_a$znames_labels <- if (rev2) paste0(datas[[2]]$label, " minus ", datas[[1]]$label) else paste0(datas[[1]]$label, " minus ", datas[[2]]$label)
+                            args_a$zlab <- fmt_label(job_get(job, "anomaly_zlab", if (nzchar(datas[[ref_i]]$units)) paste0("anomaly [", datas[[ref_i]]$units, "]") else "anomaly"))
+                            args_a$znames_labels <- if (revi) paste0(datas[[oi]]$label, " minus ", datas[[ref_i]]$label) else paste0(datas[[ref_i]]$label, " minus ", datas[[oi]]$label)
                             if (is_depth_y) args_a$ylim <- rev(range(ya, finite=T))
                             args_a$n <- NULL; args_a$m <- NULL # 1 panel -- always image.plot.nxm's own default, never inherited from the main plot's own n/m
+                            args_a$plotname <- fout_anom # not the main plot's own `fout` (`args_a` started as a copy of `args`)
                             message("--> anomaly plot \"", fout_anom, "\", zlim = [", signif(zlim_a[1], 3), ", ", signif(zlim_a[2], 3), "] ...")
-                            open_dev(contour_width/1.3, contour_height, path=fout_anom)
-                            do.call(image.plot.nxm, args_a)
-                            message("\nrun `my_dev.off(", fout_anom, ") ...")
-                            my_dev.off(fout_anom)
+                            do.call(image.plot.nxm, args_a) # opens/closes its own device itself (see the main plot's own call above)
                             if (!file.exists(fout_anom)) stop("plot ", ploti, ": `fout_anom` = \"", fout_anom, "\" was not created")
                         }
                     }
-                } else { # ndata > 2: data 1 is the common reference (e.g. the model), interpolated onto
-                         # each of data 2..ndata's own axes in turn -- 1 panel per i, each on *that*
-                         # dataset's own native resolution (not 1 shared grid)
-                    anoms <- vector("list", ndata - 1); xs <- vector("list", ndata - 1); ys <- vector("list", ndata - 1)
-                    znames_a <- character(ndata - 1); ok <- logical(ndata - 1)
-                    for (i in 2:ndata) {
-                        if (!isTRUE(job_get(job, "same_units", F)) && !same_units(datas[[1]]$units, datas[[i]]$units)) {
-                            message("--> `anomaly` = T but units differ for data 1 vs data ", i, " (\"", datas[[1]]$units, "\" vs \"",
-                                    datas[[i]]$units, "\"): set `fac` and `same_units` = T --> skip panel ", i - 1)
+                } else { # ndata > 2: the reference (e.g. the model, always the *last* entry) is interpolated
+                         # onto each of the other (1..ndata-1) entries' own axes in turn -- 1 panel per other
+                         # entry, each on *that* dataset's own native resolution (not 1 shared grid)
+                    other_idxs <- seq_len(ndata - 1)
+                    anoms <- vector("list", length(other_idxs)); xs <- vector("list", length(other_idxs)); ys <- vector("list", length(other_idxs))
+                    znames_a <- character(length(other_idxs)); ok <- logical(length(other_idxs))
+                    for (oi in other_idxs) {
+                        if (!isTRUE(job_get(job, "same_units", F)) && !same_units(datas[[ref_i]]$units, datas[[oi]]$units)) {
+                            message("--> `anomaly` = T but units differ for data ", ref_i, " vs data ", oi, " (\"", datas[[ref_i]]$units, "\" vs \"",
+                                    datas[[oi]]$units, "\"): set `fac` and `same_units` = T --> skip panel ", oi)
                             next
                         }
                         srt <- function(v) order(as.numeric(v))
-                        ox1 <- srt(x[[1]]); oy1 <- srt(y[[1]]); oxi <- srt(x[[i]]); oyi <- srt(y[[i]])
-                        x1 <- as.numeric(x[[1]])[ox1]; y1 <- as.numeric(y[[1]])[oy1]
-                        xi <- as.numeric(x[[i]])[oxi]; yi <- as.numeric(y[[i]])[oyi]; zi <- z[[i]][oxi, oyi, drop=F]
-                        z1 <- z[[1]][ox1, oy1, drop=F]
-                        z1_on_i <- if (isTRUE(all.equal(x1, xi)) && isTRUE(all.equal(y1, yi))) z1
-                                   else fields::interp.surface.grid(list(x=x1, y=y1, z=z1), list(x=xi, y=yi))$z
-                        revi <- isTRUE(datas[[i]]$anom_reverse)
-                        anom <- if (revi) zi - z1_on_i else z1_on_i - zi
+                        oxr <- srt(x[[ref_i]]); oyr <- srt(y[[ref_i]]); oxi <- srt(x[[oi]]); oyi <- srt(y[[oi]])
+                        xr <- as.numeric(x[[ref_i]])[oxr]; yr <- as.numeric(y[[ref_i]])[oyr]
+                        xi <- as.numeric(x[[oi]])[oxi]; yi <- as.numeric(y[[oi]])[oyi]; zi <- z[[oi]][oxi, oyi, drop=F]
+                        zr <- z[[ref_i]][oxr, oyr, drop=F]
+                        zr_on_i <- if (isTRUE(all.equal(xr, xi)) && isTRUE(all.equal(yr, yi))) zr
+                                   else fields::interp.surface.grid(list(x=xr, y=yr, z=zr), list(x=xi, y=yi))$z
+                        revi <- isTRUE(datas[[oi]]$anom_reverse)
+                        anom <- if (revi) zi - zr_on_i else zr_on_i - zi
                         if (!any(is.finite(anom))) {
-                            message("--> no overlap of data 1 and data ", i, " --> skip panel ", i - 1)
+                            message("--> no overlap of data ", ref_i, " and data ", oi, " --> skip panel ", oi)
                             next
                         }
-                        anoms[[i - 1]] <- anom
-                        xs[[i - 1]] <- if (inherits(x[[i]], "POSIXct")) x[[i]][oxi] else xi
-                        ys[[i - 1]] <- if (inherits(y[[i]], "POSIXct")) y[[i]][oyi] else yi
-                        znames_a[i - 1] <- if (revi) paste0(datas[[i]]$label, " minus ", datas[[1]]$label) else paste0(datas[[1]]$label, " minus ", datas[[i]]$label)
-                        ok[i - 1] <- T
-                    } # for i
+                        anoms[[oi]] <- anom
+                        xs[[oi]] <- if (inherits(x[[oi]], "POSIXct")) x[[oi]][oxi] else xi
+                        ys[[oi]] <- if (inherits(y[[oi]], "POSIXct")) y[[oi]][oyi] else yi
+                        znames_a[oi] <- if (revi) paste0(datas[[oi]]$label, " minus ", datas[[ref_i]]$label) else paste0(datas[[ref_i]]$label, " minus ", datas[[oi]]$label)
+                        ok[oi] <- T
+                    } # for oi
                     if (!any(ok)) {
                         message("--> no anomaly panel succeeded --> skip \"", fout_anom, "\"")
                     } else {
@@ -1229,16 +1432,17 @@ for (ploti in seq_along(plots)) {
                         args_a <- args
                         args_a$x <- xs; args_a$y <- ys; args_a$z <- anoms
                         args_a$ip <- image.plot.pre(zlim=zlim_a, nlevels=nlevels, anom_colorbar=T)
-                        args_a$zlab <- fmt_label(job_get(job, "anomaly_zlab", if (nzchar(datas[[1]]$units)) paste0("anomaly [", datas[[1]]$units, "]") else "anomaly"))
+                        args_a$zlab <- fmt_label(job_get(job, "anomaly_zlab", if (nzchar(datas[[ref_i]]$units)) paste0("anomaly [", datas[[ref_i]]$units, "]") else "anomaly"))
                         args_a$znames_labels <- znames_a
                         if (is_depth_y) args_a$ylim <- rev(range(unlist(ys), finite=T))
-                        # exactly 2 panels: stacked vertically (n x 1), as explicitly asked for; more: image.plot.nxm's own default n x m logic
+                        # exactly 2 panels: stacked vertically (n x 1), as explicitly asked for; more: image.plot.nxm's
+                        # own default n2mfrow()-based arrangement (and, now, its own matching device size) -- see
+                        # plot.r's own history for why a fixed, 1-panel-sized device here, however many panels
+                        # its n2mfrow() then crammed into it, made e.g. DFe's 21-panel anomaly plot's font/colorbar look wrong
                         if (length(anoms) == 2) { args_a$n <- 2; args_a$m <- 1 } else { args_a$n <- NULL; args_a$m <- NULL }
+                        args_a$plotname <- fout_anom # not the main plot's own `fout` (`args_a` started as a copy of `args`)
                         message("--> anomaly plot \"", fout_anom, "\" (", length(anoms), " panel(s)), zlim = [", signif(zlim_a[1], 3), ", ", signif(zlim_a[2], 3), "] ...")
-                        open_dev(contour_width/1.3, contour_height, path=fout_anom)
-                        do.call(image.plot.nxm, args_a)
-                        message("\nrun `my_dev.off(", fout_anom, ") ...")
-                        my_dev.off(fout_anom)
+                        do.call(image.plot.nxm, args_a) # opens/closes its own device itself (see the main plot's own call above)
                         if (!file.exists(fout_anom)) stop("plot ", ploti, ": `fout_anom` = \"", fout_anom, "\" was not created")
                     }
                 }

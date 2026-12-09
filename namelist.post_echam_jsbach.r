@@ -15,6 +15,13 @@ jobs <- list()
 # 1 job per entry of `settings`, merged into `common`; NULL removes a field
 expand_jobs <- function(common, settings) lapply(settings, function(d) utils::modifyList(common, d))
 
+hostname <- Sys.info()["nodename"]
+if (grepl("levante|^l[0-9]{5}", hostname)) { # levante; compute nodes: l12345
+    pathout <- "/work/ab1095/a270073/post"
+} else {
+    stop("hostname \"", hostname, "\" unknown: set `pathout` for it (AWI-ESM-1-REcoM only ever ran on levante)")
+}
+
 #####################################################################################################
 
 if (T) { # awiesm1 raw echam/jsbach
@@ -23,7 +30,7 @@ if (T) { # awiesm1 raw echam/jsbach
             setup   = "AWI-ESM-1-REcoM",
             model   = "echam6", varnamein="co2_burden", fpattern="*_<year><mon>.01_co2", code="*_<year><mon>.01_co2.codes", mode="fldmean",
             #model   = "jsbach",
-            pathout = "/work/ab1095/a270073/post"
+            pathout = pathout
         ),
         settings=list(
             list(
@@ -69,7 +76,7 @@ if (T) {
         common=list(setup="AWI-ESM-1-REcoM", model="echam6", experiment="esm-ssp534os2",
                     pathin="/work/ba1066/a270073/out/awicm-1.0-recom/awi-esm-1-1-lr_kh800/esm-ssp534os2/outdata/echam",
                     fpattern="*_<year><mon>.01_co2", code="*_<year><mon>.01_co2.codes", mode="fldint",
-                    from=2040, to=2100, pathout="/work/ab1095/a270073/post"),
+                    from=2040, to=2100, pathout=pathout),
         settings=lapply(co2_vars, function(v) list(varnamein=v))
     ))
 }
@@ -89,7 +96,7 @@ if (T) {
         jobs <- c(jobs, expand_jobs(
             common=list(setup="AWI-ESM-1-REcoM", model="echam6", varnamein=v, mode="select",
                         fpattern="*_<year><mon>.01_co2", code="*_<year><mon>.01_co2.codes",
-                        pathout="/work/ab1095/a270073/post"),
+                        pathout=pathout),
             settings=lapply(co2_flx_runs, function(r) c(r, pathin=paste0("/work/{ab1095,ba1103,ba1066}/a270073/out/awicm-1.0-recom/awi-esm-1-1-lr_kh800/",
                                                                          r$experiment, "/outdata/echam")))
         ))

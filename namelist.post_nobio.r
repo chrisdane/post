@@ -17,6 +17,9 @@
 #dry <- T # default: F; set T to only print the cdo commands without running them
 #force <- T # redo existing fout
 
+hostname <- Sys.info()["nodename"]
+if (!grepl("levante|^l[0-9]{5}", hostname)) stop("hostname \"", hostname, "\" unknown: `pathout`/`pathin`/`fgriddes` below are levante-specific (DKRZ `/work`, `/pool/data/AWICM`); AWI-ESM-1-REcoM never ran on albedo")
+
 pathout <- "/work/ab1095/a270073/post"
 setup <- "AWI-ESM-1-REcoM"
 pathin <- "/work/{ab1095,ba1103,ba1066}/a270073/out/awicm-1.0-recom/awi-esm-1-1-lr_kh800/<run>/outdata/"
